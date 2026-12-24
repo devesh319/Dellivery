@@ -32,6 +32,8 @@ class Conversation(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     ndr_id: Mapped[str | None] = mapped_column(String(128))
+    # The sandbox credential belongs to this eval conversation and is never returned.
+    eval_tms_api_key: Mapped[str | None] = mapped_column(Text)
     # Operational draft for the confirmed TMS payload. Never include in logs or prompts.
     draft: Mapped[dict | None] = mapped_column(JSON)
     city: Mapped[str | None] = mapped_column(String(128))

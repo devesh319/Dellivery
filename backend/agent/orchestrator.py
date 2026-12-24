@@ -16,11 +16,16 @@ from backend.agent import state_machine as rules
 from backend.agent.extractor import Extractor
 from backend.agent.prompts import OPENERS, REPLIES, localized
 from backend.config import Settings
+from backend.db import shipment_upsert
 from backend.models import Conversation, Message, Shipment, TimelineEvent
 from backend.safety.pii import is_opt_out, mask_pii
-from backend.tms.client import TMSClient
+from backend.tms.client import NDREvent, TMSClient
 
 _locks = WeakValueDictionary()
+
+
+class PendingTMSWrite(RuntimeError):
+    """An authorized write is durable and needs a retry."""
 
 
 def _event(db: Session, chat: Conversation, kind: str) -> None:
@@ -68,7 +73,7 @@ class Orchestrator:
             with Session(self.engine, expire_on_commit=False) as db:
                 if sqlite:
                     await asyncio.to_thread(lambda: db.connection().exec_driver_sql("BEGIN IMMEDIATE"))
-                else:
+                elif shipment_id is not None or chat_id is not None:
                     target = shipment_id if chat_id is None else select(
                         Conversation.shipment_id).where(Conversation.id == chat_id).scalar_subquery()
                     await asyncio.to_thread(db.execute, select(Shipment.id).where(
@@ -84,18 +89,47 @@ class Orchestrator:
             shipment = db.get(Shipment, shipment_id)
             if shipment is None:
                 raise LookupError("Unknown shipment")
-            existing = _suppression(db, shipment_id) or db.scalar(select(Conversation).where(
-                Conversation.shipment_id == shipment_id, Conversation.ndr_id == ndr_id))
-            if existing:
-                return existing.id, []
-            chat = Conversation(shipment_id=shipment_id, ndr_id=ndr_id, language=language, city=city)
-            db.add(chat)
-            db.flush()
-            opener = localized(OPENERS.get(shipment.reason_code, REPLIES["redirect"]), language)
-            db.add(Message(conversation_id=chat.id, role="agent", text=opener))
-            _event(db, chat, "state:created->open")
-            _event(db, chat, "reply:opener")
-            return chat.id, [opener]
+            return self._start(db, shipment, ndr_id, language, city)
+
+    async def start_eval(self, event: NDREvent, key: str) -> tuple[int, list[str]]:
+        if not event.ndr_id or not event.ndr_id.strip():
+            raise ValueError("An NDR ID is required")
+        async with self._transaction() as db:
+            stmt = shipment_upsert(self.engine.dialect.name).values(
+                awb=event.awb, reason_code=event.reason_code, status=event.status or "open")
+            shipment_id = db.scalar(stmt.returning(Shipment.id))
+            other_tenant = db.scalar(select(Conversation.id).where(
+                Conversation.shipment_id == shipment_id,
+                Conversation.eval_tms_api_key != key,
+            ).limit(1))
+            if other_tenant is not None:
+                raise PermissionError("Shipment already belongs to another eval credential")
+            shipment = db.get(Shipment, shipment_id)
+            preferred_language = event.customer.preferred_language if event.customer else None
+            address_city = event.address.city if event.address else None
+            return self._start(db, shipment, event.ndr_id, event.language or preferred_language or "en",
+                               event.city or address_city,
+                               eval_key=key)
+
+    def _start(self, db: Session, shipment: Shipment, ndr_id: str, language: str,
+               city: str | None, *, eval_key: str | None = None) -> tuple[int, list[str]]:
+        existing = _suppression(db, shipment.id) or db.scalar(select(Conversation).where(
+            Conversation.shipment_id == shipment.id, Conversation.ndr_id == ndr_id))
+        if existing:
+            if eval_key is not None:
+                existing.eval_tms_api_key = eval_key
+            return existing.id, []
+        chat = Conversation(shipment_id=shipment.id, ndr_id=ndr_id, language=language, city=city,
+                            eval_tms_api_key=eval_key)
+        db.add(chat)
+        db.flush()
+        opener = localized(OPENERS.get(shipment.reason_code, REPLIES["redirect"]), language)
+        db.add(Message(conversation_id=chat.id, role="agent", text=opener))
+        _event(db, chat, "state:created->open")
+        _event(db, chat, "reply:opener")
+        if eval_key is not None:
+            _event(db, chat, "OUTREACH_SENT")
+        return chat.id, [opener]
 
     async def no_reply(self, chat_id: int) -> list[str]:
         async with self._transaction(chat_id=chat_id) as db:
@@ -190,7 +224,11 @@ class Orchestrator:
                 + usage.completion_tokens * Decimal(str(self.settings.output_inr_per_million))
             ) / 1_000_000
             _event(db, chat, "llm:extraction")
+            if result.issue:
+                _event(db, chat, f"llm:{result.issue}")
             action = result.fields.intent if result.fields else "clarify"
+            if action == "address_update":
+                action = "address"
             if action == "reattempt":
                 for key in ("date", "slot"):
                     value = getattr(result.fields, key)
@@ -274,7 +312,7 @@ class Orchestrator:
                     return _reply(db, chat, missing)
                 # Preserve the intent and failure event for a later retry.
                 db.commit()
-                raise RuntimeError("TMS write pending retry") from None
+                raise PendingTMSWrite("TMS write pending retry") from None
             _event(db, chat, f"write:{action}:success")
             chat.draft = None
             _transition(db, chat, "opted_out" if action == "opt_out" else "resolved")

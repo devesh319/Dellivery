@@ -51,9 +51,9 @@ def events(service, chat_id):
             TimelineEvent.conversation_id == chat_id).order_by(TimelineEvent.id)))
 
 
-def model_reply(intent):
+def model_reply(intent, *, day=None, slot=None):
     return {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(
-        {"intent": intent, "date": None, "slot": None})}}],
+        {"intent": intent, "date": day, "slot": slot})}}],
         "usage": {"prompt_tokens": 100, "completion_tokens": 20}}
 
 
@@ -175,6 +175,18 @@ async def test_address_correction_and_check_before_confirm(service):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("intro", ["House no is missing. Full address: ", "The address is wrong. It is "])
+async def test_address_intro_preserves_unlabeled_house_number(service, intro):
+    cid, _ = await service.start(1, "N1", "en", city="Pune")
+    reply, = await service.receive(cid, intro + "B-17, Green Park Extension, near Park, pincode 411021")
+    assert "B-17, Green Park Extension, Park, Pune, 411021" in reply
+    service.tms.update_address.assert_not_awaited()
+    await service.receive(cid, "Yes")
+    service.tms.update_address.assert_awaited_once_with(
+        "A1", "N1", line1="B-17, Green Park Extension", landmark="Park", city="Pune", pincode="411021")
+
+
+@pytest.mark.anyio
 async def test_missing_house_landmark_and_city(service):
     cid, _ = await service.start(1, "N1", "en")
     for message, expected in [("Rose Lane, pincode 600020", "house or flat"),
@@ -287,14 +299,54 @@ async def test_stale_confirmation_revalidates_date(service):
 
 
 @pytest.mark.anyio
-async def test_malformed_structured_output_records_usage_and_cannot_write(service, respx_mock):
+@pytest.mark.parametrize(("language", "customer_text", "intent", "action"), [
+    ("en", "Could the courier visit later?", "reattempt", "reattempt"),
+    ("hi", "क्या मैं ऑनलाइन भुगतान कर सकता हूँ?", "prepaid", "prepaid"),
+    ("hinglish", "Parcel sender ko wapas karo", "rto", "rto"),
+    ("ta", "வேறு இடத்தில் தர வேண்டும்", "address_update", "address"),
+])
+async def test_structured_intents_reach_the_correct_confirmation_path(
+    service, respx_mock, language, customer_text, intent, action
+):
+    schedule = {"day": "2026-12-26", "slot": "evening"} if intent == "reattempt" else {}
+    route = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        json=model_reply(intent, **schedule))
+    cid, _ = await service.start(1, "N1", language, city="Chennai")
+    await service.receive(cid, customer_text)
+
+    payload = json.loads(route.calls.last.request.content)
+    context = json.loads(payload["messages"][1]["content"])
+    schema = payload["response_format"]["json_schema"]["schema"]
+    assert context["language"] == language
+    assert intent in schema["properties"]["intent"]["enum"]
+    assert set(schema["required"]) == {"intent", "date", "slot"}
+    assert schema["additionalProperties"] is False
+    assert stored(service, cid).draft["action"] == action
+    if action == "address":
+        assert stored(service, cid).status == "collecting"
+        await service.receive(cid, "Flat 4, near station, pincode 600020")
+        assert route.call_count == 1
+    assert stored(service, cid).status == "confirming"
+    for name in ("reattempt", "prepaid", "rto", "update_address"):
+        getattr(service.tms, name).assert_not_awaited()
+    await service.receive(cid, "yes")
+    assert stored(service, cid).status == "resolved"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("message", [
+    None,
+    {"content": '{"intent":"confirm","action":"prepaid"}'},
+])
+async def test_malformed_structured_output_records_usage_and_cannot_write(service, respx_mock, message):
     result = model_reply("prepaid")
-    result["choices"][0]["message"]["content"] = '{"intent":"confirm","action":"prepaid"}'
+    result["choices"][0]["message"] = message
     respx_mock.post("https://api.openai.com/v1/chat/completions").respond(json=result)
     cid, _ = await service.start(1, "N1", "en")
     await service.receive(cid, "pay online")
     await service.receive(cid, "yes")
     assert stored(service, cid).input_tokens == 100
+    assert "llm:invalid_response" in events(service, cid)
     assert service.tms.mock_calls == []
 
 

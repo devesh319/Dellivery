@@ -1,11 +1,13 @@
 import logging
 
 from sqlalchemy import URL, create_engine, event, inspect, make_url
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Engine
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.schema import CreateColumn
 
-from backend.models import Base, Conversation, TimelineEvent
+from backend.models import Base, Conversation, Shipment, TimelineEvent
 
 
 def _hide_result_rows(record: logging.LogRecord) -> bool:
@@ -36,13 +38,22 @@ def create_database_engine(database_url: str | URL) -> Engine:
     return engine
 
 
+def shipment_upsert(dialect: str):
+    insert = {"sqlite": sqlite_insert, "postgresql": postgres_insert}[dialect]
+    stmt = insert(Shipment.__table__)
+    return stmt.on_conflict_do_update(
+        index_elements=[Shipment.awb],
+        set_={"reason_code": stmt.excluded.reason_code, "status": stmt.excluded.status},
+    )
+
+
 def initialize_database(engine: Engine) -> None:
-    """Create fresh tables and upgrade existing Phase 1/2 pilot databases."""
+    """Create fresh tables and upgrade existing pilot databases."""
     with engine.begin() as connection:
         Base.metadata.create_all(connection)
         additions = {
             Conversation.__table__: ("ndr_id", "draft", "city", "reminder_sent", "input_tokens",
-                                     "output_tokens", "estimated_cost_inr"),
+                                     "output_tokens", "estimated_cost_inr", "eval_tms_api_key"),
             TimelineEvent.__table__: ("conversation_id",),
         }
         for table, columns in additions.items():

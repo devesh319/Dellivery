@@ -17,22 +17,32 @@ from zoneinfo import ZoneInfo
 import httpx
 from pydantic import AliasChoices, BaseModel, Field, StrictBool
 from sqlalchemy import Engine
-from sqlalchemy.dialects.postgresql import insert as postgres_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from backend.config import Settings
-from backend.models import Shipment
+from backend.db import shipment_upsert
 from backend.safety.pii import redact_tms_request_log
 
 NDRStatus = Literal["open", "closed"]
 Slot = Literal["morning", "afternoon", "evening"]
 
 
+class NDRCustomer(BaseModel):
+    preferred_language: str | None = None
+
+
+class NDRAddress(BaseModel):
+    city: str | None = None
+
+
 class NDREvent(BaseModel):
     awb: str = Field(min_length=1)
     reason_code: str = Field(min_length=1)
     status: NDRStatus | None = None
-    ndr_id: str | None = None
+    ndr_id: str | None = Field(default=None, validation_alias=AliasChoices("ndr_id", "id"))
+    language: str | None = None
+    city: str | None = None
+    customer: NDRCustomer | None = None
+    address: NDRAddress | None = None
 
 
 class NDRPage(BaseModel):
@@ -97,19 +107,13 @@ def _retry_after(value: str | None) -> float:
 def _upsert_page(engine: Engine, events: list[NDREvent], status: NDRStatus) -> None:
     if not events:
         return
-    insert = {"sqlite": sqlite_insert, "postgresql": postgres_insert}[engine.dialect.name]
-    stmt = insert(Shipment)
-    upsert = stmt.on_conflict_do_update(
-        index_elements=[Shipment.awb],
-        set_={"reason_code": stmt.excluded.reason_code, "status": stmt.excluded.status},
-    )
     # Executemany preserves feed order even when a page repeats an AWB.
     rows = [
         {"awb": event.awb, "reason_code": event.reason_code, "status": event.status or status}
         for event in events
     ]
     with engine.begin() as connection:
-        connection.execute(upsert, rows)
+        connection.execute(shipment_upsert(engine.dialect.name), rows)
 
 
 class TMSClient:

@@ -33,7 +33,8 @@ def answer(text: str) -> str:
 
 def edge_intent(text: str) -> str | None:
     text = normalized(text)
-    if re.search(r"\b(idiots?|useless|stupid|morons?|bewakoof|bakwas|bakwaas)\b|बेवकूफ|बेकार|मूर्ख|பயனற்ற|முட்டாள்", text):
+    if re.search(r"\b(idiots?|useless|stupid|morons?|bewakoof|bakwa{1,2}s|bekaar|pagal|go to hell)\b"
+                 r"|बेवकूफ|बेकार|मूर्ख|பயனற்ற|முட்டாள்", text):
         return "abuse"
     if re.search(r"\b(discounts?|refunds?|free delivery|chhoot|chhut)\b|छूट|रिफंड|मुफ़्त|मुफ्त|தள்ளுபடி|இலவச|பணத்தைத் திருப்பி", text):
         return "policy"
@@ -93,6 +94,7 @@ _PIN = re.compile(r"(?<!\w)(?:pin(?:\s?code)?|पिनकोड|पिन क�
 _LANDMARK = re.compile(r"(?:\b(?:near|opposite|beside|landmark)\b\s*[:=-]?\s*([^,;]+)|"
                        r"([^,;]+?)\s+(?:ke paas|के पास|அருகில்))", re.I)
 _CITY = re.compile(r"(?:^|[,;]\s*)city\s*[:=-]\s*([^,;]+)", re.I)
+_ADDRESS_INTRO = re.compile(r"\baddress\s*(?:[:=]|is\s+(?:wrong|incorrect)\s*[.;]\s*it\s+is\b)", re.I)
 
 
 def address_clue(text: str) -> bool:
@@ -117,6 +119,8 @@ def address_fields(text: str, missing: str | None) -> dict:
     if landmark:
         fields["landmark"] = (landmark[1] or landmark[2]).strip(" .,।")
         text = text[:landmark.start()] + text[landmark.end():]
+    if intro := _ADDRESS_INTRO.search(text):
+        text = text[intro.end():].lstrip()
     house = _HOUSE.search(text)
     if house:
         fields["line1"] = text[house.start():].strip(" ,.;।")

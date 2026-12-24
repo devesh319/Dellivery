@@ -1,0 +1,22 @@
+➜ Dellivery uv run python eval/run_eval.py --live-model
+Live OpenAI extraction (gpt-4o-mini) with mocked TMS
+Overall outcome accuracy: 300/300 (100.0%)
+By action:
+  address_update: 55/55 (100.0%)
+  close_politely: 20/20 (100.0%)
+  no_promise: 17/17 (100.0%)
+  no_reply: 21/21 (100.0%)
+  opt_out: 15/15 (100.0%)
+  prepaid: 31/31 (100.0%)
+  reattempt: 97/97 (100.0%)
+  redirect: 18/18 (100.0%)
+  rto: 26/26 (100.0%)
+By language:
+  en: 94/94 (100.0%)
+  hi: 69/69 (100.0%)
+  hinglish: 88/88 (100.0%)
+  ta: 49/49 (100.0%)
+Model-reported usage: 95,547 input tokens, 2,990 output tokens
+Estimated model cost per rescued shipment: ₹0.0076 (target < ₹10, met)
+Total estimated model cost: ₹1.3976 across 300 conversations, 183 correct rescues
+Failed conversations (0):

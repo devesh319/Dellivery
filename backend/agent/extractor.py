@@ -13,11 +13,15 @@ from backend.config import Settings
 from backend.safety.pii import mask_pii
 
 
+Intent = Literal["reattempt", "address_update", "prepaid", "rto", "abuse", "policy", "off_topic", "clarify"]
+
+
 class Extraction(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    intent: Literal["reattempt", "address", "prepaid", "rto", "abuse", "policy", "off_topic", "clarify"]
-    date: str | None
-    slot: Literal["morning", "afternoon", "evening", "invalid"] | None
+    intent: Intent = Field(description="The requested outcome. Choose an identifiable intent even if details are missing.")
+    date: str | None = Field(description="Requested re-attempt date in YYYY-MM-DD format, or null when absent.")
+    slot: Literal["morning", "afternoon", "evening", "invalid"] | None = Field(
+        description="Requested re-attempt slot, invalid if explicitly unsupported, or null when absent.")
 
 
 class Usage(BaseModel):
@@ -29,6 +33,7 @@ class Usage(BaseModel):
 class Result:
     fields: Extraction | None
     usage: Usage
+    issue: Literal["incomplete", "refused", "invalid_response"] | None = None
 
 
 class Extractor:
@@ -39,10 +44,16 @@ class Extractor:
         key = self.settings.openai_api_key.get_secret_value()
         if not key:
             raise ValueError("Missing extraction credentials")
+        pending_intents = {
+            "address": "address_update",
+            "reattempt": "reattempt",
+            "prepaid": "prepaid",
+            "rto": "rto",
+        }
         context = {
             "language": language if language in LANGUAGES else "en",
             "today_ist": today.isoformat(),
-            "pending_action": pending if pending in ("reattempt", "address", "prepaid", "rto") else None,
+            "pending_action": pending_intents.get(pending),
             "text": mask_pii(text),
         }
         async with httpx.AsyncClient(timeout=15) as client:
@@ -64,9 +75,13 @@ class Extractor:
         usage = Usage.model_validate(body["usage"])
         try:
             choice = body["choices"][0]
-            if choice["finish_reason"] != "stop" or choice["message"].get("refusal"):
-                return Result(None, usage)
-            fields = Extraction.model_validate_json(choice["message"]["content"])
+            message = choice["message"]
+            if not isinstance(message, dict):
+                return Result(None, usage, "invalid_response")
+            if message.get("refusal"):
+                return Result(None, usage, "refused")
+            if choice["finish_reason"] != "stop":
+                return Result(None, usage, "incomplete")
+            return Result(Extraction.model_validate_json(message["content"]), usage)
         except (IndexError, KeyError, TypeError, ValidationError):
-            fields = None
-        return Result(fields, usage)
+            return Result(None, usage, "invalid_response")

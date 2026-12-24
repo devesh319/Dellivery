@@ -20,9 +20,11 @@
 - [x] Log every step to `timeline_events` and track token cost in ₹.
 
 ## Phase 4: Eval Hooks & Offline Benchmark
-- [ ] Implement `POST /api/eval/conversations` and synchronous `POST /api/eval/conversations/{id}/messages` behind `ENABLE_EVAL_HOOKS=true`.
-- [ ] Build `eval/run_eval.py` to evaluate all 300 `data/sample_conversations.jsonl` cases, reporting outcome accuracy and ₹ cost per rescued shipment.
-- [ ] Run evals and fix any failing edge cases until accuracy > 95%.
+- [x] Implement `POST /api/eval/conversations` and synchronous `POST /api/eval/conversations/{id}/messages` behind `ENABLE_EVAL_HOOKS=true`.
+- [x] Build `eval/run_eval.py` to evaluate all 300 `data/sample_conversations.jsonl` cases, reporting outcome accuracy and ₹ cost per rescued shipment.
+- [x] Run evals and fix any failing edge cases until accuracy > 95%. The local replay matched 10/10 smoke cases and 300/300 full-run cases. Estimated model cost was ₹0.0037 per correct rescue using local intent extraction and mocked TMS. Pytest passed 51 tests.
+
+The live `gpt-4o-mini` benchmark with mocked TMS improved from 191/300 to 300/300 after clarifying the structured-output intent definitions. The 40-case verification passed 40/40. The full run passed all 31 prepaid and 97 re-attempt cases and reported 95,547 input tokens and 2,990 output tokens. Estimated model cost was ₹0.0076 per correct rescue. Pytest passed 56 tests.
 
 ## Phase 5: Ops Console & WhatsApp-Style Chat UI (`frontend/`)
 - [ ] Build Ops Console (`/ops`): KPI cards (contacted, resolved, rescued %, median time to resolve, ₹/rescue), filterable shipment table, chat viewer, per-shipment timeline, and Human Takeover toggle.

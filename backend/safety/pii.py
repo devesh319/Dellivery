@@ -38,7 +38,7 @@ please delivery deliver redeliver reattempt retry reschedule again available hom
 today tomorrow day after days later morning afternoon evening night monday tuesday
 wednesday thursday friday saturday sunday next week any time between before
 one two three four not never no ordered order refuse refused cancel return parcel
-package cod cash online pay payment prepaid link collect change update wrong address
+package cod cash online pay payment prepaid upi link collect change update wrong address
 flat house landmark pincode city near yes correct confirm sorry instead but only if
 discount refund free useless idiot idiots stupid wasting match cricket weather
 main mujhe mera meri ghar pe par nahi tha thi kal parso parson aaj subah dopahar
