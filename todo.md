@@ -35,6 +35,8 @@ The live `gpt-4o-mini` benchmark with mocked TMS improved from 191/300 to 300/30
 The production frontend build and all 60 pytest tests passed. A browser smoke test verified both pages, bidirectional chat polling, takeover, handback, and timeline updates on one FastAPI server.
 
 ## Phase 6: Polish & Deployment
-- [ ] Add per-brand config (`backend/config/brands.json`: tone, languages, allowed actions).
-- [ ] Add `Dockerfile` and deployment config; verify live `/api/eval/*` against the TMS sandbox.
-- [ ] Write clear `README.md` with setup, architecture, eval results, and demo instructions.
+- [x] Add per-brand config (`backend/config/brands.json`: tone, languages, allowed actions).
+- [x] Add `Dockerfile` and `.dockerignore`; verify live `/api/eval/*` against the TMS sandbox.
+- [x] Write clear `README.md` with setup, architecture, eval results, and demo instructions.
+
+The frontend production build and all 63 pytest tests passed. Both eval hooks returned HTTP 200 against the live TMS sandbox, and a confirmed re-attempt on a synthetic NDR completed synchronously. Docker image verification was blocked by the unavailable local daemon.

@@ -11,6 +11,7 @@ from pydantic import SecretStr
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
+from backend.agent.brand_policy import BRANDS, brand_policy
 from backend.agent.orchestrator import Orchestrator
 from backend.agent.prompts import LANGUAGES, OPENERS
 from backend.config import Settings
@@ -63,6 +64,51 @@ def test_all_five_openers_are_distinct_in_each_language():
     for index in range(len(LANGUAGES)):
         assert len({variants[index] for variants in OPENERS.values()}) == 5
     assert all(len(set(variants)) == 4 for variants in OPENERS.values())
+
+
+def test_all_pilot_brand_profiles_load():
+    assert set(BRANDS) == {
+        "boat", "mamaearth", "wakefit", "plum", "snitch", "bewakoof", "sugar cosmetics",
+        "lenskart lite", "bombay shaving co", "the souled store",
+    }
+    assert len({profile.tone for profile in BRANDS.values()}) == len(BRANDS)
+    assert brand_policy("  boAt ") is BRANDS["boat"]
+    assert brand_policy("Unknown brand") is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("request_text", [
+    "Can I pay online?",
+    "Change my address to Flat 302, Rose Lane, near the post office, Pune 411027",
+])
+async def test_brand_policy_blocks_model_and_local_actions(service, respx_mock, monkeypatch, request_text):
+    profile = brand_policy("boAt")
+    monkeypatch.setitem(BRANDS, "boat", profile.model_copy(update={
+        "languages": ("en",), "allowed_actions": ("reattempt", "rto"),
+    }))
+    with Session(service.engine) as db:
+        db.get(Shipment, 1).brand = "boAt"
+        db.commit()
+    cid, opener = await service.start(1, "N1", "ta")
+    assert opener == ["How can I help with this delivery?"]
+    assert stored(service, cid).language == "en"
+    model = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(json=model_reply("prepaid"))
+    assert await service.receive(cid, request_text) == ["I’ve passed this delivery to Operations."]
+    if request_text == "Can I pay online?":
+        prompt, turn = json.loads(model.calls.last.request.content)["messages"]
+        assert profile.tone in prompt["content"]
+        assert json.loads(prompt["content"].splitlines()[-1]) == {
+            "tone": profile.tone, "languages": ["en"], "allowed_actions": ["reattempt", "rto"],
+        }
+        assert json.loads(turn["content"])["language"] == "en"
+    else:
+        assert not model.called
+    assert stored(service, cid).draft is None
+    assert "handoff:brand_policy" in events(service, cid)
+    assert await service.receive(cid, "yes") == []
+    assert not service.tms.mock_calls
+    await service.receive(cid, "STOP")
+    service.tms.opt_out.assert_awaited_once_with("A1", "N1")
 
 
 @pytest.mark.parametrize("phone", ["9876543210", "+91 (98765) 43210", "९८७६५४३२१०"])

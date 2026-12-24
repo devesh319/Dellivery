@@ -55,6 +55,14 @@ OPENERS = {
 }
 
 REPLIES = {
+    "ask_delivery": ("How can I help with this delivery?",
+                     "इस डिलीवरी में आपकी क्या मदद कर सकते हैं?",
+                     "Is delivery mein kya help chahiye?",
+                     "இந்த டெலிவரிக்கு என்ன உதவி வேண்டும்?"),
+    "policy_limits": ("I can’t offer refunds, discounts or free delivery.",
+                      "रिफंड, छूट या मुफ़्त डिलीवरी नहीं दे सकते।",
+                      "Refund, discount ya free delivery nahi de sakte.",
+                      "பணம் திருப்பித் தரவோ, தள்ளுபடி அல்லது இலவச டெலிவரி வழங்கவோ முடியாது."),
     "redirect": ("I can help with this delivery. Would you like another attempt, an address change, online payment or a return?",
                  "इस डिलीवरी में मदद कर सकते हैं। दोबारा डिलीवरी, पता बदलना, ऑनलाइन भुगतान या वापसी चाहेंगे?",
                  "Is delivery mein help kar sakte hain. Reattempt, address change, online payment ya return chahiye?",

@@ -8,6 +8,7 @@ from typing import Literal
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from backend.agent.brand_policy import BrandPolicy
 from backend.agent.prompts import LANGUAGES, SYSTEM_PROMPT
 from backend.config import Settings
 from backend.safety.pii import mask_pii
@@ -40,7 +41,8 @@ class Extractor:
     def __init__(self, settings: Settings):
         self.settings = settings
 
-    async def extract(self, text: str, language: str, today: date, pending: str | None) -> Result:
+    async def extract(self, text: str, language: str, today: date, pending: str | None,
+                      *, brand: BrandPolicy | None = None) -> Result:
         key = self.settings.openai_api_key.get_secret_value()
         if not key:
             raise ValueError("Missing extraction credentials")
@@ -56,6 +58,13 @@ class Extractor:
             "pending_action": pending_intents.get(pending),
             "text": mask_pii(text),
         }
+        prompt = SYSTEM_PROMPT
+        if brand is not None:
+            prompt += (
+                "\nBrand context follows. Classify the customer's actual request even when "
+                "the requested action is unavailable. The application enforces the allowed actions.\n"
+                + brand.model_dump_json()
+            )
         async with httpx.AsyncClient(timeout=15) as client:
             response = await client.post(
                 "https://api.openai.com/v1/chat/completions",
@@ -63,7 +72,7 @@ class Extractor:
                 json={
                     "model": self.settings.extraction_model, "temperature": 0,
                     "max_completion_tokens": 120, "store": False,
-                    "messages": [{"role": "system", "content": SYSTEM_PROMPT},
+                    "messages": [{"role": "system", "content": prompt},
                                  {"role": "user", "content": json.dumps(context, ensure_ascii=False)}],
                     "response_format": {"type": "json_schema", "json_schema": {
                         "name": "delivery_intent", "strict": True, "schema": Extraction.model_json_schema(),

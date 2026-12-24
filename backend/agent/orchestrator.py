@@ -10,6 +10,7 @@ from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
 from backend.agent import state_machine as rules
+from backend.agent.brand_policy import ALL_ACTIONS, OPENER_ACTIONS, brand_policy
 from backend.agent.extractor import Extractor
 from backend.agent.prompts import OPENERS, REPLIES, localized
 from backend.config import Settings
@@ -39,7 +40,16 @@ def _transition(db: Session, chat: Conversation, status: str) -> None:
 
 
 def _reply(db: Session, chat: Conversation, key: str, details: str = "") -> list[str]:
-    template = localized(REPLIES[key], chat.language)
+    brand = brand_policy(chat.shipment.brand)
+    variants = REPLIES[key]
+    language = chat.language
+    if brand is not None:
+        language = brand.language_for(language)
+        if key == "redirect" and not ALL_ACTIONS.issubset(brand.allowed_actions):
+            variants = REPLIES["ask_delivery"]
+        elif key == "policy" and not {"reattempt", "rto"}.issubset(brand.allowed_actions):
+            variants = REPLIES["policy_limits"]
+    template = localized(variants, language)
     # The private read-back goes to the customer only. The transcript is redacted.
     transcript = template.format(details="[address]" if key == "confirm_address" else details)
     db.add(Message(conversation_id=chat.id, role="agent", text=transcript))
@@ -107,11 +117,18 @@ class Orchestrator:
             if eval_key is not None:
                 existing.eval_tms_api_key = eval_key
             return existing.id, []
+        brand = brand_policy(shipment.brand)
+        variants = OPENERS.get(shipment.reason_code, REPLIES["redirect"])
+        if brand is not None:
+            language = brand.language_for(language)
+            offered = OPENER_ACTIONS.get(shipment.reason_code, ALL_ACTIONS)
+            if not offered.issubset(brand.allowed_actions):
+                variants = REPLIES["ask_delivery"]
         chat = Conversation(shipment_id=shipment.id, ndr_id=ndr_id, language=language, city=city,
                             eval_tms_api_key=eval_key)
         db.add(chat)
         db.flush()
-        opener = localized(OPENERS.get(shipment.reason_code, REPLIES["redirect"]), language)
+        opener = localized(variants, language)
         db.add(Message(conversation_id=chat.id, role="agent", text=opener))
         _event(db, chat, "state:created->open")
         _event(db, chat, "reply:opener")
@@ -203,6 +220,7 @@ class Orchestrator:
     async def _turn(self, db: Session, chat: Conversation, text: str) -> list[str] | None:
         draft = dict(chat.draft or {})
         previous = draft.get("action")
+        brand = brand_policy(chat.shipment.brand)
         today = self.today()
         schedule = rules.local_schedule(text, today)
         addr = rules.address_fields(text, draft.get("missing"))
@@ -217,6 +235,8 @@ class Orchestrator:
             chat.draft = None
             _transition(db, chat, "abuse_closed" if edge == "abuse" else "open")
             return _reply(db, chat, edge)
+        if previous is not None and brand is not None and not brand.allows(previous):
+            return self._brand_handoff(db, chat)
         assent = rules.answer(text)
         if assent in rules.YES:
             if chat.status != "confirming":
@@ -239,7 +259,11 @@ class Orchestrator:
             action = "reattempt"
         else:
             try:
-                result = await self.extractor.extract(safe_text, chat.language, today, previous)
+                if brand is None:
+                    result = await self.extractor.extract(safe_text, chat.language, today, previous)
+                else:
+                    result = await self.extractor.extract(
+                        safe_text, brand.language_for(chat.language), today, previous, brand=brand)
             except (ValueError, httpx.HTTPError, KeyError, TypeError):
                 chat.draft = None
                 _transition(db, chat, "ops")
@@ -269,7 +293,15 @@ class Orchestrator:
             _transition(db, chat, "abuse_closed" if action == "abuse" else "open")
             return _reply(db, chat, action if action in ("abuse", "policy") else "redirect")
 
+        if brand is not None and not brand.allows(action):
+            return self._brand_handoff(db, chat)
         return await self._propose(db, chat, action, schedule, addr, today)
+
+    def _brand_handoff(self, db: Session, chat: Conversation) -> list[str]:
+        chat.draft = None
+        _transition(db, chat, "ops")
+        _event(db, chat, "handoff:brand_policy")
+        return _reply(db, chat, "ops")
 
     async def _propose(self, db: Session, chat: Conversation, action: str, schedule: dict,
                        addr: dict, today: date) -> list[str]:

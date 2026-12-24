@@ -1,0 +1,52 @@
+{
+  "boAt": {
+    "tone": "Upbeat and concise",
+    "languages": ["en", "hi", "hinglish", "ta"],
+    "allowed_actions": ["reattempt", "address_update", "prepaid", "rto"]
+  },
+  "Mamaearth": {
+    "tone": "Warm and reassuring",
+    "languages": ["en", "hi", "hinglish", "ta"],
+    "allowed_actions": ["reattempt", "address_update", "prepaid", "rto"]
+  },
+  "Wakefit": {
+    "tone": "Calm and practical",
+    "languages": ["en", "hi", "hinglish", "ta"],
+    "allowed_actions": ["reattempt", "address_update", "prepaid", "rto"]
+  },
+  "Plum": {
+    "tone": "Friendly and conversational",
+    "languages": ["en", "hi", "hinglish", "ta"],
+    "allowed_actions": ["reattempt", "address_update", "prepaid", "rto"]
+  },
+  "Snitch": {
+    "tone": "Direct and energetic",
+    "languages": ["en", "hi", "hinglish", "ta"],
+    "allowed_actions": ["reattempt", "address_update", "prepaid", "rto"]
+  },
+  "Bewakoof": {
+    "tone": "Casual and approachable",
+    "languages": ["en", "hi", "hinglish", "ta"],
+    "allowed_actions": ["reattempt", "address_update", "prepaid", "rto"]
+  },
+  "Sugar Cosmetics": {
+    "tone": "Confident and friendly",
+    "languages": ["en", "hi", "hinglish", "ta"],
+    "allowed_actions": ["reattempt", "address_update", "prepaid", "rto"]
+  },
+  "Lenskart Lite": {
+    "tone": "Clear and helpful",
+    "languages": ["en", "hi", "hinglish", "ta"],
+    "allowed_actions": ["reattempt", "address_update", "prepaid", "rto"]
+  },
+  "Bombay Shaving Co": {
+    "tone": "Polished and straightforward",
+    "languages": ["en", "hi", "hinglish", "ta"],
+    "allowed_actions": ["reattempt", "address_update", "prepaid", "rto"]
+  },
+  "The Souled Store": {
+    "tone": "Friendly and informal",
+    "languages": ["en", "hi", "hinglish", "ta"],
+    "allowed_actions": ["reattempt", "address_update", "prepaid", "rto"]
+  }
+}
