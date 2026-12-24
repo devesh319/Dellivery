@@ -1,7 +1,7 @@
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Numeric, String, Text, func
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Numeric, String, Text, false, func
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -14,6 +14,7 @@ class Shipment(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     awb: Mapped[str] = mapped_column(String(64), unique=True)
+    brand: Mapped[str | None] = mapped_column(String(128))
     reason_code: Mapped[str] = mapped_column(String(64))
     status: Mapped[str] = mapped_column(String(32), default="open")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -38,6 +39,7 @@ class Conversation(Base):
     draft: Mapped[dict | None] = mapped_column(JSON)
     city: Mapped[str | None] = mapped_column(String(128))
     reminder_sent: Mapped[bool] = mapped_column(Boolean, server_default="0")
+    human_takeover: Mapped[bool] = mapped_column(Boolean, server_default=false())
     input_tokens: Mapped[int] = mapped_column(server_default="0")
     output_tokens: Mapped[int] = mapped_column(server_default="0")
     estimated_cost_inr: Mapped[Decimal] = mapped_column(Numeric(16, 8), server_default="0")
@@ -65,6 +67,7 @@ class TimelineEvent(Base):
     shipment_id: Mapped[int] = mapped_column(ForeignKey("shipments.id"), index=True)
     conversation_id: Mapped[int | None] = mapped_column(ForeignKey("conversations.id"))
     event_type: Mapped[str] = mapped_column(String(64))
+    human_takeover: Mapped[bool | None] = mapped_column(Boolean)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     shipment: Mapped[Shipment] = relationship(back_populates="timeline_events")

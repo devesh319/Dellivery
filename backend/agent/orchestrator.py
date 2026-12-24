@@ -1,11 +1,8 @@
 """Phase 3 service entry points. Each method returns customer-visible messages."""
 
-import asyncio
-from contextlib import asynccontextmanager, nullcontext
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Callable
-from weakref import WeakValueDictionary
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -16,16 +13,19 @@ from backend.agent import state_machine as rules
 from backend.agent.extractor import Extractor
 from backend.agent.prompts import OPENERS, REPLIES, localized
 from backend.config import Settings
-from backend.db import shipment_upsert
+from backend.db import shipment_upsert, write_transaction
 from backend.models import Conversation, Message, Shipment, TimelineEvent
 from backend.safety.pii import is_opt_out, mask_pii
 from backend.tms.client import NDREvent, TMSClient
 
-_locks = WeakValueDictionary()
-
+CONTACT_SUPPRESSED = ("opted_out", "stopping")
 
 class PendingTMSWrite(RuntimeError):
     """An authorized write is durable and needs a retry."""
+
+
+class TMSUnavailable(RuntimeError):
+    """The chat has no configured TMS connection."""
 
 
 def _event(db: Session, chat: Conversation, kind: str) -> None:
@@ -50,42 +50,30 @@ def _reply(db: Session, chat: Conversation, key: str, details: str = "") -> list
 def _suppression(db: Session, shipment_id: int) -> Conversation | None:
     return db.scalars(select(Conversation).where(
         Conversation.shipment_id == shipment_id,
-        Conversation.status.in_(("opted_out", "stopping")),
+        Conversation.status.in_(CONTACT_SUPPRESSED),
     ).limit(1)).first()
 
 
 class Orchestrator:
-    def __init__(self, engine: Engine, tms: TMSClient, *, settings: Settings | None = None,
+    def __init__(self, engine: Engine, tms: TMSClient | None, *, settings: Settings | None = None,
                  extractor: Extractor | None = None, today: Callable[[], date] | None = None):
         self.engine = engine
-        self.tms = tms
+        self._tms = tms
         self.settings = settings or Settings()
         self.extractor = extractor or Extractor(self.settings)
         self.today = today or (lambda: datetime.now(ZoneInfo("Asia/Kolkata")).date())
 
-    @asynccontextmanager
-    async def _transaction(self, *, shipment_id: int | None = None, chat_id: int | None = None):
-        # SQLite has one writer (and in-memory SQLite shares one connection).
-        # PostgreSQL serializes just the shipment, including all its conversations.
-        sqlite = self.engine.dialect.name == "sqlite"
-        lock = _locks.setdefault(self.engine, asyncio.Lock()) if sqlite else nullcontext()
-        async with lock:
-            with Session(self.engine, expire_on_commit=False) as db:
-                if sqlite:
-                    await asyncio.to_thread(lambda: db.connection().exec_driver_sql("BEGIN IMMEDIATE"))
-                elif shipment_id is not None or chat_id is not None:
-                    target = shipment_id if chat_id is None else select(
-                        Conversation.shipment_id).where(Conversation.id == chat_id).scalar_subquery()
-                    await asyncio.to_thread(db.execute, select(Shipment.id).where(
-                        Shipment.id == target).with_for_update())
-                yield db
-                db.commit()
+    @property
+    def tms(self) -> TMSClient:
+        if self._tms is None:
+            raise TMSUnavailable
+        return self._tms
 
     async def start(self, shipment_id: int, ndr_id: str, language: str, *,
                     city: str | None = None) -> tuple[int, list[str]]:
         if not ndr_id.strip():
             raise ValueError("An NDR ID is required")
-        async with self._transaction(shipment_id=shipment_id) as db:
+        async with write_transaction(self.engine, shipment_id=shipment_id) as db:
             shipment = db.get(Shipment, shipment_id)
             if shipment is None:
                 raise LookupError("Unknown shipment")
@@ -94,9 +82,9 @@ class Orchestrator:
     async def start_eval(self, event: NDREvent, key: str) -> tuple[int, list[str]]:
         if not event.ndr_id or not event.ndr_id.strip():
             raise ValueError("An NDR ID is required")
-        async with self._transaction() as db:
+        async with write_transaction(self.engine) as db:
             stmt = shipment_upsert(self.engine.dialect.name).values(
-                awb=event.awb, reason_code=event.reason_code, status=event.status or "open")
+                awb=event.awb, brand=event.brand, reason_code=event.reason_code, status=event.status or "open")
             shipment_id = db.scalar(stmt.returning(Shipment.id))
             other_tenant = db.scalar(select(Conversation.id).where(
                 Conversation.shipment_id == shipment_id,
@@ -132,12 +120,12 @@ class Orchestrator:
         return chat.id, [opener]
 
     async def no_reply(self, chat_id: int) -> list[str]:
-        async with self._transaction(chat_id=chat_id) as db:
+        async with write_transaction(self.engine, chat_id=chat_id) as db:
             chat = db.get(Conversation, chat_id)
             if chat is None:
                 raise LookupError("Unknown conversation")
             if (_suppression(db, chat.shipment_id) or chat.status in rules.TERMINAL
-                    or chat.status == "writing"):
+                    or chat.status == "writing" or chat.human_takeover):
                 return []
             if chat.reminder_sent:
                 chat.draft = None
@@ -147,8 +135,43 @@ class Orchestrator:
             chat.reminder_sent = True
             return _reply(db, chat, "reminder")
 
-    async def receive(self, chat_id: int, text: str) -> list[str]:
-        async with self._transaction(chat_id=chat_id) as db:
+    async def set_takeover(self, chat_id: int, enabled: bool | None) -> bool:
+        async with write_transaction(self.engine, chat_id=chat_id) as db:
+            chat = db.get(Conversation, chat_id)
+            if chat is None:
+                raise LookupError("Unknown conversation")
+            target = not chat.human_takeover if enabled is None else enabled
+            if target == chat.human_takeover:
+                return target
+            if chat.status in {"resolved", "abuse_closed"} or _suppression(db, chat.shipment_id):
+                raise PermissionError("Conversation is closed")
+            chat.human_takeover = target
+            if target and chat.status in {"collecting", "confirming"}:
+                # A later 'yes' must not authorize a proposal made before the human took over.
+                chat.draft = None
+                _transition(db, chat, "open")
+            elif not target and chat.status == "ops":
+                _transition(db, chat, "open")
+            db.add(TimelineEvent(shipment_id=chat.shipment_id, conversation_id=chat.id,
+                                 event_type="HUMAN_TAKEOVER", human_takeover=target))
+            return target
+
+    async def manual_reply(self, chat_id: int, text: str) -> Message:
+        async with write_transaction(self.engine, chat_id=chat_id) as db:
+            chat = db.get(Conversation, chat_id)
+            if chat is None:
+                raise LookupError("Unknown conversation")
+            if (not chat.human_takeover or chat.status in {"resolved", "abuse_closed"}
+                    or _suppression(db, chat.shipment_id)):
+                raise PermissionError("An active human takeover is required")
+            message = Message(conversation_id=chat.id, role="ops", text=text)
+            db.add(message)
+            _event(db, chat, "HUMAN_REPLY")
+            db.flush()
+            return message
+
+    async def receive(self, chat_id: int, text: str, *, capture_handoff: bool = False) -> list[str]:
+        async with write_transaction(self.engine, chat_id=chat_id) as db:
             chat = db.get(Conversation, chat_id)
             if chat is None:
                 raise LookupError("Unknown conversation")
@@ -158,8 +181,14 @@ class Orchestrator:
                 if stopped.status != "stopping" or stopped.id != chat_id:
                     return []
             elif is_opt_out(text):
+                if capture_handoff:
+                    db.add(Message(conversation_id=chat.id, role="customer", text="STOP"))
                 chat.draft = {"action": "opt_out"}
                 _transition(db, chat, "stopping")
+            elif chat.human_takeover or (capture_handoff and chat.status == "ops"):
+                db.add(Message(conversation_id=chat.id, role="customer", text=text))
+                _event(db, chat, "CUSTOMER_MESSAGE")
+                return []
             elif chat.status in rules.TERMINAL:
                 return []
             elif chat.status != "writing":
@@ -278,11 +307,11 @@ class Orchestrator:
         return _reply(db, chat, f"confirm_{action}", rules.summary(draft, chat.language))
 
     async def _finish_write(self, shipment_id: int, chat_id: int) -> list[str]:
-        async with self._transaction(shipment_id=shipment_id) as db:
+        async with write_transaction(self.engine, shipment_id=shipment_id) as db:
             chat = db.get(Conversation, chat_id)
             if chat.status not in ("writing", "stopping"):
                 return []
-            if chat.status == "writing" and _suppression(db, shipment_id):
+            if chat.status == "writing" and (chat.human_takeover or _suppression(db, shipment_id)):
                 return []
             draft = chat.draft
             action = draft["action"]
@@ -303,7 +332,7 @@ class Orchestrator:
                     await self.tms.opt_out(*args)
                 else:
                     raise RuntimeError("Unknown pending action")
-            except (httpx.HTTPError, ValueError) as exc:
+            except (httpx.HTTPError, ValueError, TMSUnavailable) as exc:
                 _event(db, chat, f"write:{action}:failed")
                 if isinstance(exc, ValueError) and action in ("address", "reattempt"):
                     missing = "pincode" if action == "address" else "schedule"

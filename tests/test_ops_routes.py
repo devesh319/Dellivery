@@ -1,0 +1,166 @@
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+
+import httpx
+import pytest
+import respx
+from fastapi.testclient import TestClient
+from pydantic import SecretStr
+from sqlalchemy.orm import Session
+
+from backend.agent.extractor import Extractor
+from backend.config import Settings
+from backend.main import create_app
+from backend.models import Conversation, Message, Shipment, TimelineEvent
+
+OPS = "/api/ops"
+CHAT = "/api/chat/conversations"
+TMS_URL = "https://tms.example.test"
+
+
+@pytest.fixture
+def client(tmp_path):
+    settings = Settings(database_url=f"sqlite:///{tmp_path / 'ops.db'}", enable_eval_hooks=False,
+                        tms_base_url=TMS_URL, tms_api_key=SecretStr("sandbox-test"),
+                        openai_api_key=SecretStr(""))
+    with TestClient(create_app(settings)) as client:
+        yield client
+
+
+def add_chat(db, awb, **kwargs):
+    shipment = Shipment(awb=awb, brand="Plum", reason_code="CUSTOMER_NOT_REACHABLE")
+    chat = Conversation(shipment=shipment, language="ta", ndr_id=f"NDR-{awb}", **kwargs)
+    db.add(chat)
+    db.flush()
+    return chat
+
+
+def test_takeover_manual_reply_and_handback(client, monkeypatch):
+    async def unexpected_extraction(*args):
+        pytest.fail("A customer message during takeover reached the extractor")
+
+    monkeypatch.setattr(Extractor, "extract", unexpected_extraction)
+    with Session(client.app.state.db_engine) as db:
+        chat = add_chat(db, "HANDOFF", status="confirming", draft={"action": "prepaid"})
+        chat_id = chat.id
+        db.commit()
+
+    ops = f"{OPS}/conversations/{chat_id}"
+    customer = f"{CHAT}/{chat_id}"
+    assert client.post(f"{ops}/reply", json={"text": "Hello"}).status_code == 409
+    assert client.post(f"{ops}/takeover").json() == {"human_takeover": True}
+    assert client.post(f"{ops}/takeover", json={"human_takeover": True}).status_code == 200
+
+    paused = client.post(f"{customer}/messages", json={"text": "Can you call me?"}).json()
+    assert paused["conversation"]["human_takeover"] is True
+    assert paused["conversation"]["status"] == "open"
+    assert paused["replies"] == []
+    assert [(msg["role"], msg["text"]) for msg in paused["messages"]] == [("customer", "Can you call me?")]
+
+    reply = client.post(f"{ops}/reply", json={"text": "I’m checking with the delivery team."})
+    assert reply.status_code == 201
+    assert reply.json()["role"] == "ops"
+    assert client.get(customer).json()["messages"][-1] == reply.json()
+    assert client.post(f"{ops}/takeover", json={"human_takeover": False}).json() == {"human_takeover": False}
+
+    # A deterministic policy reply confirms normal agent routing has resumed.
+    resumed = client.post(f"{customer}/messages", json={"text": "Give me a discount"}).json()
+    assert resumed["replies"]
+    assert resumed["messages"][-1]["role"] == "agent"
+    assert client.post(f"{ops}/reply", json={"text": "Hello"}).status_code == 409
+
+    detail = client.get(f"{OPS}/shipments/HANDOFF").json()
+    events = detail["timeline_events"]
+    takeover_events = [event for event in events if event["event_type"] == "HUMAN_TAKEOVER"]
+    assert [event["human_takeover"] for event in takeover_events] == [True, False]
+    assert [(event["created_at"], event["id"]) for event in events] == sorted(
+        (event["created_at"], event["id"]) for event in events)
+    assert [msg["role"] for msg in detail["messages"]] == ["customer", "ops", "customer", "agent"]
+
+
+@respx.mock
+def test_stop_still_applies_during_takeover(client):
+    with Session(client.app.state.db_engine) as db:
+        chat = add_chat(db, "SUPPRESSED", human_takeover=True)
+        chat_id = chat.id
+        db.commit()
+
+    stop = respx.post(f"{TMS_URL}/v1/shipments/SUPPRESSED/opt-out").mock(return_value=httpx.Response(200))
+    customer = f"{CHAT}/{chat_id}/messages"
+    stopped = client.post(customer, json={"text": "STOP"}).json()
+    assert stopped["conversation"]["status"] == "opted_out"
+    assert stopped["messaging_closed"]
+    assert len(stopped["replies"]) == 1
+    assert client.post(customer, json={"text": "STOP"}).json()["replies"] == []
+    assert stop.call_count == 1
+    assert stop.calls.last.request.headers["Idempotency-Key"]
+    assert client.post(f"{OPS}/conversations/{chat_id}/reply", json={"text": "Hello"}).status_code == 409
+
+
+def test_shipment_filters_use_latest_conversation_and_detail_has_history(client):
+    now = datetime(2026, 12, 20, tzinfo=UTC)
+    with Session(client.app.state.db_engine) as db:
+        old = add_chat(db, "FILTER", created_at=now, eval_tms_api_key="private-test-key",
+                       draft={"line1": "private address"})
+        latest = Conversation(shipment=old.shipment, language="hi", created_at=now)
+        db.add(latest)
+        old.messages.append(Message(role="agent", text="First attempt", created_at=now))
+        latest.messages.append(Message(role="agent", text="Latest attempt", created_at=now))
+        db.add(Shipment(awb="NO-CHAT", reason_code="OTHER", status="closed"))
+        db.commit()
+        latest_id = latest.id
+
+    response = client.get(f"{OPS}/shipments", params={
+        "status": "open", "brand": "Plum", "reason_code": "CUSTOMER_NOT_REACHABLE", "language": "hi",
+    })
+    assert response.status_code == 200
+    shipment, = response.json()
+    assert shipment["awb"] == "FILTER"
+    assert shipment["latest_conversation"]["id"] == latest_id
+    assert shipment["latest_conversation"]["human_takeover"] is False
+    assert client.get(f"{OPS}/shipments", params={"language": "ta"}).json() == []
+
+    detail = client.get(f"{OPS}/shipments/FILTER")
+    assert detail.headers["Cache-Control"] == "no-store"
+    assert [msg["text"] for msg in detail.json()["messages"]] == ["First attempt", "Latest attempt"]
+    assert "private-test-key" not in detail.text
+    assert "private address" not in detail.text
+    assert client.get(f"{OPS}/shipments/NO-CHAT").json()["latest_conversation"] is None
+    assert client.get(f"{OPS}/shipments/MISSING").status_code == 404
+    assert client.get(f"{CHAT}/999").status_code == 404
+
+
+def test_metrics_count_distinct_shipments_and_use_all_model_costs(client):
+    response = client.get(f"{OPS}/metrics")
+    assert response.json() == {
+        "contacted": 0, "resolved": 0, "rescued_count": 0, "rescued_pct": 0,
+        "median_time_to_resolve_mins": None, "cost_per_rescued_inr": None,
+    }
+    now = datetime(2026, 12, 20, tzinfo=UTC)
+    with Session(client.app.state.db_engine) as db:
+        for awb, action, minutes, cost in [
+            ("RESCUE", "reattempt", 5, "1.75"),
+            ("RETURN", "rto", 15, "0.75"),
+            ("OPEN", None, 0, "0.50"),
+        ]:
+            chat = add_chat(db, awb, status="resolved" if action else "open", estimated_cost_inr=Decimal(cost))
+            chat.messages.extend([Message(role="agent", text="Hi", created_at=now),
+                                  Message(role="agent", text="Follow-up", created_at=now + timedelta(minutes=2))])
+            if action:
+                ended = now + timedelta(minutes=minutes)
+                for event in (f"write:{action}:success", "state:writing->resolved"):
+                    db.add(TimelineEvent(shipment_id=chat.shipment_id, conversation_id=chat.id,
+                                         event_type=event, created_at=ended))
+            if awb == "RESCUE":
+                duplicate = Conversation(shipment=chat.shipment, status="resolved", language="en")
+                db.add(duplicate)
+                db.flush()
+                db.add(TimelineEvent(shipment_id=chat.shipment_id, conversation_id=duplicate.id,
+                                     event_type="write:prepaid:success", created_at=now + timedelta(days=1)))
+        db.commit()
+
+    metrics = client.get(f"{OPS}/metrics").json()
+    assert metrics == {
+        "contacted": 3, "resolved": 2, "rescued_count": 1, "rescued_pct": pytest.approx(100 / 3),
+        "median_time_to_resolve_mins": 10, "cost_per_rescued_inr": 3,
+    }

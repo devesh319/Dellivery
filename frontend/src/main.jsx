@@ -1,0 +1,335 @@
+import { StrictMode, useEffect, useRef, useState } from 'react'
+import { createRoot } from 'react-dom/client'
+import './styles.css'
+
+const inr = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 4 })
+const number = new Intl.NumberFormat('en-IN', { maximumFractionDigits: 1 })
+const time = new Intl.DateTimeFormat('en-IN', { timeStyle: 'short', timeZone: 'Asia/Kolkata' })
+const dateTime = new Intl.DateTimeFormat('en-IN', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Kolkata' })
+const languages = { en: 'English', hi: 'Hindi', hinglish: 'Hinglish', ta: 'Tamil' }
+const closedStatuses = ['resolved', 'abuse_closed', 'stopping', 'opted_out']
+
+async function api(path, { body, signal } = {}) {
+  const response = await fetch(path, {
+    cache: 'no-store', signal,
+    ...(body && {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  })
+  const result = await response.json()
+  if (!response.ok) throw new Error(result.detail || 'Request failed')
+  return result
+}
+
+function usePolling(path) {
+  const [result, setResult] = useState(null)
+  const [version, setVersion] = useState(0)
+  useEffect(() => {
+    if (!path) return
+    const controller = new AbortController()
+    let timer
+    async function poll() {
+      try {
+        const data = await api(path, { signal: controller.signal })
+        if (!controller.signal.aborted) setResult({ path, data })
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          setResult(previous => ({ path, data: previous?.path === path ? previous.data : undefined, error: error.message }))
+        }
+      } finally {
+        if (!controller.signal.aborted) timer = setTimeout(poll, 4000)
+      }
+    }
+    poll()
+    return () => {
+      controller.abort()
+      clearTimeout(timer)
+    }
+  }, [path, version])
+  return { ...(result?.path === path ? result : {}), refresh: () => setVersion(value => value + 1) }
+}
+
+function label(value) {
+  if (!value) return '—'
+  return value.toLowerCase().replaceAll('_', ' ').replace(/^./, character => character.toUpperCase())
+}
+
+function ownership(chat) {
+  if (!chat) return 'No conversation'
+  if (closedStatuses.includes(chat.status)) return label(chat.status)
+  if (chat.human_takeover) return 'Human takeover'
+  return chat.status === 'ops' ? 'Awaiting Ops' : 'AI handling'
+}
+
+function MessageList({ messages, simulator = false, previews = {} }) {
+  const end = useRef(null)
+  const lastId = messages.at(-1)?.id
+  useEffect(() => {
+    if (end.current) end.current.parentElement.scrollTop = end.current.parentElement.scrollHeight
+  }, [lastId])
+  return (
+    <div className={`transcript ${simulator ? 'simulator-transcript' : ''}`} role="log" aria-label="Chat transcript">
+      {!messages.length && <p className="empty">No messages yet.</p>}
+      {messages.map(message => (
+        <article key={message.id} className={`bubble ${message.role === 'customer' ? 'customer-bubble' : 'staff-bubble'}`}>
+          {!simulator && <strong>{{ customer: 'Customer', agent: 'AI agent', ops: 'Ops agent' }[message.role] ?? message.role}</strong>}
+          <p>{previews[message.id] ?? message.text}</p>
+          <time dateTime={message.created_at} title={dateTime.format(new Date(message.created_at))}>
+            {time.format(new Date(message.created_at))}
+          </time>
+        </article>
+      ))}
+      <div ref={end} />
+    </div>
+  )
+}
+
+function Composer({ onSend, busy, placeholder, button, disabled = false }) {
+  const [text, setText] = useState('')
+  async function submit(event) {
+    event.preventDefault()
+    if (disabled || busy || !text.trim()) return
+    if (await onSend(text.trim())) setText('')
+  }
+  return (
+    <form className="composer" onSubmit={submit}>
+      <textarea aria-label={placeholder} placeholder={placeholder} rows={1} maxLength={2000}
+        value={text} onChange={event => setText(event.target.value)} disabled={disabled}
+        onKeyDown={event => {
+          if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+            event.preventDefault()
+            event.currentTarget.form.requestSubmit()
+          }
+        }} />
+      <button className="primary" disabled={busy || disabled || !text.trim()}>{busy ? 'Sending…' : button}</button>
+    </form>
+  )
+}
+
+const kpis = [
+  ['contacted', 'Contacted', number],
+  ['resolved', 'Resolved', number],
+  ['rescued_count', 'Rescued', number],
+  ['rescued_pct', 'Rescue rate', new Intl.NumberFormat('en-IN', { style: 'percent', maximumFractionDigits: 1 })],
+  ['median_time_to_resolve_mins', 'Median resolution', new Intl.NumberFormat('en-IN', { style: 'unit', unit: 'minute', maximumFractionDigits: 1 })],
+  ['cost_per_rescued_inr', 'Cost per rescue', inr],
+]
+
+const filterFields = [['status', 'Status'], ['brand', 'Brand'], ['reason_code', 'Reason'], ['language', 'Language']]
+const filterValue = (row, field) => field === 'language' ? row.latest_conversation?.language : row[field]
+const filterLabel = (field, value) => field === 'brand' ? value : field === 'language' ? languages[value] ?? value : label(value)
+
+function timelineLabel(event) {
+  if (event.event_type === 'HUMAN_TAKEOVER') return event.human_takeover ? 'Ops took over' : 'Handed back to AI'
+  if (event.event_type === 'HUMAN_REPLY') return 'Ops sent a reply'
+  if (event.event_type === 'CUSTOMER_MESSAGE') return 'Customer sent a message'
+  return event.event_type.split(':').map(part => label(part.replace('->', ' → '))).join(' · ')
+}
+
+function ShipmentDetail({ awb, onClose, refreshList }) {
+  const detail = usePolling(`/api/ops/shipments/${encodeURIComponent(awb)}`)
+  const [actionError, setActionError] = useState('')
+  const [pending, setPending] = useState('')
+  const shipment = detail.data
+  const chat = shipment?.latest_conversation
+  const closed = chat && (closedStatuses.includes(chat.status) ||
+    shipment.conversations.some(item => ['stopping', 'opted_out'].includes(item.status)))
+
+  async function perform(action, body) {
+    setPending(action)
+    setActionError('')
+    try {
+      await api(`/api/ops/conversations/${chat.id}/${action}`, { body })
+      return true
+    } catch (error) {
+      setActionError(error.message)
+      return false
+    } finally {
+      detail.refresh()
+      refreshList()
+      setPending('')
+    }
+  }
+
+  return (
+    <aside className="detail" aria-label="Shipment details">
+      <header className="detail-header">
+        <div>
+          <h2>{awb}</h2>
+          {shipment && <p>{[shipment.brand, label(shipment.reason_code), label(shipment.status)].filter(Boolean).join(' · ')}</p>}
+        </div>
+        <button className="close" type="button" onClick={onClose} aria-label="Close shipment details">×</button>
+      </header>
+      {(detail.error || actionError) && <p className="error" role="alert">{actionError || detail.error}</p>}
+      {!shipment && !detail.error && <p className="empty">Loading shipment…</p>}
+      {shipment && <>
+        {chat && <div className="detail-actions">
+          <span className={`pill ${chat.human_takeover ? 'human' : ''}`}>{ownership(chat)}</span>
+          <a href={`/chat/${chat.id}`} target="_blank" rel="noreferrer">Open customer chat ↗</a>
+          {!closed && <button className="primary takeover" disabled={!!pending}
+            onClick={() => perform('takeover', { human_takeover: !chat.human_takeover })}>
+            {chat.human_takeover ? 'Hand Back to AI' : 'Take Over'}
+          </button>}
+        </div>}
+        <div className="detail-grid">
+          <section className="transcript-panel">
+            <h3>Chat transcript</h3>
+            <MessageList messages={shipment.messages} />
+            {chat?.human_takeover && !closed && <Composer key={chat.id} onSend={text => perform('reply', { text })}
+              busy={pending === 'reply'} disabled={pending === 'takeover'} placeholder="Write a reply as Ops" button="Send" />}
+          </section>
+          <section className="timeline-panel">
+            <h3>Event timeline</h3>
+            {!shipment.timeline_events.length && <p className="empty">No events yet.</p>}
+            <ol className="timeline">
+              {shipment.timeline_events.map(event => (
+                <li key={event.id}>
+                  <strong>{timelineLabel(event)}</strong>
+                  <time dateTime={event.created_at}>{dateTime.format(new Date(event.created_at))}</time>
+                </li>
+              ))}
+            </ol>
+          </section>
+        </div>
+      </>}
+    </aside>
+  )
+}
+
+function OpsConsole() {
+  const metrics = usePolling('/api/ops/metrics')
+  const shipments = usePolling('/api/ops/shipments')
+  const [filters, setFilters] = useState({})
+  const [selected, setSelected] = useState(null)
+  const rows = shipments.data ?? []
+  const visible = rows.filter(row => filterFields.every(([field]) => !filters[field] || filterValue(row, field) === filters[field]))
+  const error = metrics.error || shipments.error
+
+  return (
+    <>
+      <header className="masthead">
+        <div className="brand"><span className="brand-mark" aria-hidden="true">D</span>Dellivery</div>
+        <span className={`feed ${error ? 'feed-error' : ''}`}>
+          {error ? 'Connection interrupted' : shipments.data && metrics.data ? 'Live feed' : 'Connecting'}
+        </span>
+      </header>
+      <main className="workspace mx-auto w-full">
+        <h1>Ops Console</h1>
+        <section className="kpis grid" aria-label="Pilot metrics">
+          {kpis.map(([key, title, format]) => {
+            const value = metrics.data?.[key]
+            return <div className="kpi" key={key}>
+              <p>{title}</p>
+              <strong>{value == null ? '—' : format.format(key === 'rescued_pct' ? value / 100 : value)}</strong>
+            </div>
+          })}
+        </section>
+        {error && <p className="error" role="alert">{error}</p>}
+        <div className={`work-grid ${selected ? 'with-detail' : ''}`}>
+          <section className="shipments" aria-labelledby="shipments-heading">
+            <div className="section-heading">
+              <h2 id="shipments-heading">Shipments</h2>
+              {shipments.data && <span>{visible.length} of {rows.length}</span>}
+            </div>
+            <div className="filters flex flex-wrap">
+              {filterFields.map(([field, title]) => {
+                const options = [...new Set(rows.map(row => filterValue(row, field)).filter(Boolean)
+                  .concat(filters[field] ? [filters[field]] : []))].sort()
+                return (
+                  <label key={field}>
+                    {title}
+                    <select value={filters[field] ?? ''} onChange={event => setFilters({ ...filters, [field]: event.target.value })}>
+                      <option value="">All</option>
+                      {options.map(value => <option key={value} value={value}>{filterLabel(field, value)}</option>)}
+                    </select>
+                  </label>
+                )
+              })}
+              {Object.values(filters).some(Boolean) && <button className="reset" onClick={() => setFilters({})}>Clear filters</button>}
+            </div>
+            <div className="table-scroll">
+              <table>
+                <thead><tr>
+                  <th>AWB / Brand</th><th>Reason</th><th>Status</th><th>Language</th><th>Conversation</th>
+                </tr></thead>
+                <tbody>
+                  {visible.map(row => (
+                    <tr key={row.awb} className={row.awb === selected ? 'selected' : ''}>
+                      <td><button className="awb" aria-expanded={row.awb === selected}
+                        onClick={() => setSelected(row.awb === selected ? null : row.awb)}>{row.awb}</button>
+                        <small>{row.brand ?? '—'}</small></td>
+                      <td>{label(row.reason_code)}</td>
+                      <td><span className="pill">{label(row.status)}</span></td>
+                      <td>{filterLabel('language', row.latest_conversation?.language) ?? '—'}</td>
+                      <td><span className={`pill ${row.latest_conversation?.human_takeover ? 'human' : ''}`}>{ownership(row.latest_conversation)}</span></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {!visible.length && <p className="empty">{shipments.data
+                ? rows.length ? 'No shipments match these filters.' : 'No shipments have been imported yet.'
+                : shipments.error ? 'Shipment data is unavailable.' : 'Loading shipments…'}</p>}
+            </div>
+          </section>
+          {selected && <ShipmentDetail key={selected} awb={selected} onClose={() => setSelected(null)}
+            refreshList={() => { shipments.refresh(); metrics.refresh() }} />}
+        </div>
+      </main>
+    </>
+  )
+}
+
+function CustomerChat({ conversationId }) {
+  const path = `/api/chat/conversations/${conversationId}`
+  const chat = usePolling(path)
+  const [sent, setSent] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [sendError, setSendError] = useState('')
+  const [previews, setPreviews] = useState({})
+  const data = sent && (sent.messages.at(-1)?.id ?? 0) > (chat.data?.messages.at(-1)?.id ?? 0) ? sent : chat.data
+
+  async function send(text) {
+    setBusy(true)
+    setSendError('')
+    try {
+      const result = await api(`${path}/messages`, { body: { text } })
+      setSent(result)
+      // Keep the private address read-back on the sending screen only.
+      const last = result.messages.at(-1)
+      if (last?.role === 'agent' && last.text.includes('[address]') && result.replies.length) {
+        setPreviews(previous => ({ ...previous, [last.id]: result.replies.at(-1) }))
+      }
+      return true
+    } catch (error) {
+      setSendError(error.message)
+      return false
+    } finally {
+      chat.refresh()
+      setBusy(false)
+    }
+  }
+
+  return (
+    <main className="simulator">
+      <header className="chat-header">
+        <span className="brand-mark" aria-hidden="true">D</span>
+        <div><h1>Dellivery Support</h1>
+          <p>{data ? [data.awb, ownership(data.conversation)].join(' · ') : 'Customer chat'}</p></div>
+      </header>
+      {(sendError || chat.error) && <p className="error" role="alert">{sendError || chat.error}</p>}
+      {data ? <>
+        <MessageList messages={data.messages} simulator previews={previews} />
+        {data.messaging_closed || closedStatuses.includes(data.conversation.status)
+          ? <p className="chat-closed">This conversation is closed.</p>
+          : <Composer onSend={send} busy={busy} placeholder="Type a message" button="Send" />}
+      </> : !chat.error && <p className="empty">Loading conversation…</p>}
+    </main>
+  )
+}
+
+const conversationMatch = window.location.pathname.match(/^\/chat\/(\d+)\/?$/)
+createRoot(document.getElementById('root')).render(
+  <StrictMode>{conversationMatch ? <CustomerChat conversationId={conversationMatch[1]} /> : <OpsConsole />}</StrictMode>,
+)

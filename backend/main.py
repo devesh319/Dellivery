@@ -1,11 +1,18 @@
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
+from backend.api.chat_routes import router as chat_router
 from backend.api.eval_routes import router as eval_router
+from backend.api.ops_routes import router as ops_router
 from backend.config import Settings
 from backend.db import create_database_engine, initialize_database
+
+FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -23,8 +30,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title="Dellivery NDR Resolution", lifespan=lifespan)
     app.state.settings = settings
+    app.include_router(ops_router)
+    app.include_router(chat_router)
     if settings.enable_eval_hooks:
         app.include_router(eval_router)
+
+    assets = FRONTEND_DIST / "assets"
+    if assets.is_dir():
+        app.mount("/assets", StaticFiles(directory=assets), name="frontend-assets")
+
+    @app.get("/ops", include_in_schema=False)
+    @app.get("/chat/{conversation_id:int}", include_in_schema=False)
+    def frontend() -> FileResponse:
+        index = FRONTEND_DIST / "index.html"
+        if not index.is_file():
+            raise HTTPException(503, "Build the frontend with npm run build")
+        return FileResponse(index, headers={"Cache-Control": "no-cache"})
 
     @app.get("/health")
     def health() -> dict[str, str]:

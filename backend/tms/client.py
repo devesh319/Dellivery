@@ -36,6 +36,7 @@ class NDRAddress(BaseModel):
 
 class NDREvent(BaseModel):
     awb: str = Field(min_length=1)
+    brand: str | None = None
     reason_code: str = Field(min_length=1)
     status: NDRStatus | None = None
     ndr_id: str | None = Field(default=None, validation_alias=AliasChoices("ndr_id", "id"))
@@ -109,7 +110,8 @@ def _upsert_page(engine: Engine, events: list[NDREvent], status: NDRStatus) -> N
         return
     # Executemany preserves feed order even when a page repeats an AWB.
     rows = [
-        {"awb": event.awb, "reason_code": event.reason_code, "status": event.status or status}
+        {"awb": event.awb, "brand": event.brand, "reason_code": event.reason_code,
+         "status": event.status or status}
         for event in events
     ]
     with engine.begin() as connection:

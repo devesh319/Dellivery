@@ -27,9 +27,12 @@
 The live `gpt-4o-mini` benchmark with mocked TMS improved from 191/300 to 300/300 after clarifying the structured-output intent definitions. The 40-case verification passed 40/40. The full run passed all 31 prepaid and 97 re-attempt cases and reported 95,547 input tokens and 2,990 output tokens. Estimated model cost was ₹0.0076 per correct rescue. Pytest passed 56 tests.
 
 ## Phase 5: Ops Console & WhatsApp-Style Chat UI (`frontend/`)
-- [ ] Build Ops Console (`/ops`): KPI cards (contacted, resolved, rescued %, median time to resolve, ₹/rescue), filterable shipment table, chat viewer, per-shipment timeline, and Human Takeover toggle.
-- [ ] Build WhatsApp-style customer chat UI (`/chat/:id`) for live demos.
-- [ ] Wire FastAPI to serve the built frontend static files.
+- [x] Build the Ops APIs and console (`/ops`) with six KPIs, shipment filters, a transcript and event timeline, takeover, and manual replies.
+- [x] Build the customer chat API and WhatsApp-style simulator (`/chat/:id`). Poll both interfaces every four seconds.
+- [x] Build the frontend and serve both pages and their assets from FastAPI.
+- [x] Cover metrics, filtering, history, takeover, manual replies, handback, and opt-out during takeover in pytest.
+
+The production frontend build and all 60 pytest tests passed. A browser smoke test verified both pages, bidirectional chat polling, takeover, handback, and timeline updates on one FastAPI server.
 
 ## Phase 6: Polish & Deployment
 - [ ] Add per-brand config (`backend/config/brands.json`: tone, languages, allowed actions).

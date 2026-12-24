@@ -1,9 +1,13 @@
+import asyncio
 import logging
+from contextlib import asynccontextmanager, nullcontext
+from weakref import WeakValueDictionary
 
-from sqlalchemy import URL, create_engine, event, inspect, make_url
+from sqlalchemy import URL, create_engine, event, func, inspect, make_url, select
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.schema import CreateColumn
 
@@ -43,7 +47,8 @@ def shipment_upsert(dialect: str):
     stmt = insert(Shipment.__table__)
     return stmt.on_conflict_do_update(
         index_elements=[Shipment.awb],
-        set_={"reason_code": stmt.excluded.reason_code, "status": stmt.excluded.status},
+        set_={"reason_code": stmt.excluded.reason_code, "status": stmt.excluded.status,
+              "brand": func.coalesce(stmt.excluded.brand, Shipment.brand)},
     )
 
 
@@ -52,9 +57,11 @@ def initialize_database(engine: Engine) -> None:
     with engine.begin() as connection:
         Base.metadata.create_all(connection)
         additions = {
+            Shipment.__table__: ("brand",),
             Conversation.__table__: ("ndr_id", "draft", "city", "reminder_sent", "input_tokens",
-                                     "output_tokens", "estimated_cost_inr", "eval_tms_api_key"),
-            TimelineEvent.__table__: ("conversation_id",),
+                                     "output_tokens", "estimated_cost_inr", "eval_tms_api_key",
+                                     "human_takeover"),
+            TimelineEvent.__table__: ("conversation_id", "human_takeover"),
         }
         for table, columns in additions.items():
             existing = {col["name"] for col in inspect(connection).get_columns(table.name)}
@@ -64,3 +71,33 @@ def initialize_database(engine: Engine) -> None:
                     if name == "conversation_id":
                         ddl += " REFERENCES conversations(id)"
                     connection.exec_driver_sql(f"ALTER TABLE {table.name} ADD COLUMN {ddl}")
+
+
+_locks: WeakValueDictionary[Engine, asyncio.Lock] = WeakValueDictionary()
+
+
+@asynccontextmanager
+async def write_transaction(engine: Engine, *, shipment_id: int | None = None, chat_id: int | None = None):
+    # SQLite has one writer (and in-memory SQLite shares one connection).
+    # PostgreSQL serializes just the shipment, including all its conversations.
+    sqlite = engine.dialect.name == "sqlite"
+    lock = _locks.setdefault(engine, asyncio.Lock()) if sqlite else nullcontext()
+    async with lock:
+        with Session(engine, expire_on_commit=False) as db:
+            if sqlite:
+                await asyncio.to_thread(lambda: db.connection().exec_driver_sql("BEGIN IMMEDIATE"))
+            elif shipment_id is not None or chat_id is not None:
+                target = shipment_id if chat_id is None else select(
+                    Conversation.shipment_id).where(Conversation.id == chat_id).scalar_subquery()
+                await asyncio.to_thread(db.execute, select(Shipment.id).where(
+                    Shipment.id == target).with_for_update())
+            yield db
+            db.commit()
+
+@asynccontextmanager
+async def read_session(engine: Engine):
+    # In-memory SQLite shares one connection with the write transaction.
+    lock = _locks.setdefault(engine, asyncio.Lock()) if isinstance(engine.pool, StaticPool) else nullcontext()
+    async with lock:
+        with Session(engine) as db:
+            yield db
