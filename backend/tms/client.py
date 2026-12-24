@@ -1,5 +1,6 @@
 """Async client for the pilot's legacy TMS sandbox."""
 
+import logging
 import random
 import re
 from asyncio import sleep, to_thread
@@ -21,6 +22,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from backend.config import Settings
 from backend.models import Shipment
+from backend.safety.pii import redact_tms_request_log
 
 NDRStatus = Literal["open", "closed"]
 Slot = Literal["morning", "afternoon", "evening"]
@@ -117,6 +119,7 @@ class TMSClient:
         if not settings.tms_base_url or not self._key:
             raise ValueError("TMS_BASE_URL and TMS_API_KEY are required")
         self._limiter = limiter or _process_limiter
+        logging.getLogger("httpx").addFilter(redact_tms_request_log)
         self._http = httpx.AsyncClient(
             base_url=settings.tms_base_url,
             headers={"Authorization": f"Bearer {self._key}"},
@@ -180,6 +183,9 @@ class TMSClient:
         return count
 
     async def is_serviceable(self, pincode: str) -> bool:
+        return await self.check_pincode(pincode)
+
+    async def check_pincode(self, pincode: str) -> bool:
         if not re.fullmatch(r"[0-9]{6}", pincode):
             raise ValueError("Pincode must contain six digits")
         response = await self._request("GET", f"/v1/pincodes/{pincode}")

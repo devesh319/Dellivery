@@ -4,8 +4,7 @@ from fastapi import FastAPI
 from starlette.concurrency import run_in_threadpool
 
 from backend.config import Settings
-from backend.db import create_database_engine
-from backend.models import Base
+from backend.db import create_database_engine, initialize_database
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -15,7 +14,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI):
         engine = create_database_engine(settings.database_url)
         try:
-            await run_in_threadpool(Base.metadata.create_all, engine)
+            await run_in_threadpool(initialize_database, engine)
             app.state.db_engine = engine
             yield
         finally:

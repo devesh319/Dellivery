@@ -1,0 +1,319 @@
+import asyncio
+import json
+import logging
+from datetime import date
+from decimal import Decimal
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+from pydantic import SecretStr
+from sqlalchemy import select, text
+from sqlalchemy.orm import Session
+
+from backend.agent.orchestrator import Orchestrator
+from backend.agent.prompts import LANGUAGES, OPENERS
+from backend.config import Settings
+from backend.db import create_database_engine, initialize_database
+from backend.models import Conversation, Message, Shipment, TimelineEvent
+from backend.safety.pii import is_opt_out, mask_pii
+from backend.tms.client import TMSClient
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+@pytest.fixture
+def service(tmp_path):
+    engine = create_database_engine(f"sqlite:///{tmp_path / 'agent.db'}")
+    initialize_database(engine)
+    with Session(engine) as db:
+        db.add(Shipment(awb="A1", reason_code="ADDRESS_ISSUE"))
+        db.commit()
+    tms = AsyncMock(spec=TMSClient)
+    tms.check_pincode.return_value = True
+    agent = Orchestrator(engine, tms, settings=Settings(openai_api_key=SecretStr("test")),
+                         today=lambda: date(2026, 12, 24))  # Thursday in IST
+    yield agent
+    engine.dispose()
+
+
+def stored(service, chat_id):
+    with Session(service.engine) as db:
+        return db.get(Conversation, chat_id)
+
+
+def events(service, chat_id):
+    with Session(service.engine) as db:
+        return list(db.scalars(select(TimelineEvent.event_type).where(
+            TimelineEvent.conversation_id == chat_id).order_by(TimelineEvent.id)))
+
+
+def model_reply(intent):
+    return {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(
+        {"intent": intent, "date": None, "slot": None})}}],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 20}}
+
+
+def test_all_five_openers_are_distinct_in_each_language():
+    assert set(OPENERS) == {"CUSTOMER_NOT_REACHABLE", "ADDRESS_ISSUE", "CUSTOMER_REFUSED",
+                            "COD_NOT_READY", "FUTURE_DELIVERY_REQUESTED"}
+    for index in range(len(LANGUAGES)):
+        assert len({variants[index] for variants in OPENERS.values()}) == 5
+    assert all(len(set(variants)) == 4 for variants in OPENERS.values())
+
+
+@pytest.mark.parametrize("phone", ["9876543210", "+91 (98765) 43210", "९८७६५४३२१०"])
+def test_pii_mask(phone):
+    projected = mask_pii(f"Call Priya Raman {phone}, 15 Rose Lane, pay online")
+    assert "pay online" in projected
+    assert all(piece not in projected for piece in (phone, "priya", "raman", "rose", "lane", "15"))
+
+
+@pytest.mark.anyio
+async def test_wire_payload_logs_and_cost(service, respx_mock, caplog):
+    caplog.set_level(logging.DEBUG)
+    caplog.set_level(logging.INFO, logger="sqlalchemy.engine")
+    route = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(json=model_reply("prepaid"))
+    cid, _ = await service.start(1, "N1", "en")
+    message = "My name is Priya Raman, +91 98765 43210. 38 Rose Lane. Can I pay online?"
+    reply, = await service.receive(cid, message)
+    assert "payment link" in reply
+    payload = json.loads(route.calls.last.request.content)
+    assert payload["response_format"]["json_schema"]["strict"]
+    assert "pay online" in payload["messages"][1]["content"]
+    with Session(service.engine) as db:
+        transcript = " ".join(db.scalars(select(Message.text)))
+    for sink in (json.dumps(payload), transcript, caplog.text):
+        assert all(x.casefold() not in sink.casefold() for x in
+                   ("98765", "43210", "Priya", "Raman", "38 Rose Lane", "Rose"))
+    chat = stored(service, cid)
+    assert (chat.input_tokens, chat.output_tokens) == (100, 20)
+    assert chat.estimated_cost_inr == Decimal("0.00234")
+    assert service.tms.mock_calls == []
+    await service.receive(cid, "Yes, correct")
+    service.tms.prepaid.assert_awaited_once_with("A1", "N1")
+    assert await service.receive(cid, "Yes") == []
+    assert events(service, cid)[-5:] == ["state:confirming->writing", "write:prepaid:attempt",
+                                         "write:prepaid:success", "state:writing->resolved", "reply:done"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stop", ["STOP", "stop bhejna band karo", "संदेश भेजना बंद करो",
+                                  "செய்திகள் அனுப்ப வேண்டாம்", "Please don't text me"])
+async def test_stop_is_immediate_and_durable(service, stop):
+    cid, _ = await service.start(1, "N1", "hinglish")
+    sibling, _ = await service.start(1, "N2", "en")
+    await service.receive(cid, "tomorrow morning")
+    assert len(await service.receive(cid, stop)) == 1
+    service.tms.opt_out.assert_awaited_once_with("A1", "N1")
+    restarted = Orchestrator(service.engine, service.tms)
+    for chat_id in (cid, sibling):
+        assert await restarted.receive(chat_id, "yes") == []
+        assert await restarted.receive(chat_id, stop) == []
+        assert await restarted.no_reply(chat_id) == []
+    assert await restarted.start(1, "N3", "en") == (cid, [])
+    assert service.tms.opt_out.await_count == 1
+    service.tms.reattempt.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_dropped_optout_response_blocks_reminders_and_retries_same_write(service):
+    cid, _ = await service.start(1, "N1", "en")
+    service.tms.opt_out.side_effect = [httpx.ReadTimeout("lost"), None]
+    with pytest.raises(RuntimeError, match="pending retry"):
+        await service.receive(cid, "STOP")
+    assert stored(service, cid).status == "stopping"
+    assert await service.no_reply(cid) == []
+    assert len(await service.receive(cid, "yes")) == 1
+    assert await service.receive(cid, "STOP") == []
+    assert service.tms.opt_out.await_args_list[0] == service.tms.opt_out.await_args_list[1]
+    assert "write:opt_out:failed" in events(service, cid)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("invalid", ["2026-12-27 morning", "today morning", "2026-12-28 evening", "Sunday morning",
+                                     "tomorrow night"])
+async def test_invalid_schedule_and_confirmation_gate(service, invalid):
+    cid, _ = await service.start(1, "N1", "en")
+    reply, = await service.receive(cid, invalid)
+    assert "excluding Sundays" in reply
+    await service.receive(cid, "yes")
+    service.tms.reattempt.assert_not_called()
+    reply, = await service.receive(cid, "parso subah")
+    assert "2026-12-26" in reply and "morning" in reply
+    reply, = await service.receive(cid, "tomorrow evening")
+    assert "2026-12-25" in reply and "evening" in reply
+    service.tms.reattempt.assert_not_called()
+    await service.receive(cid, "haan sahi hai")
+    service.tms.reattempt.assert_awaited_once_with("A1", "N1", date=date(2026, 12, 25),
+                                                  slot="evening", note="")
+
+
+@pytest.mark.anyio
+async def test_address_correction_and_check_before_confirm(service):
+    cid, _ = await service.start(1, "N1", "en", city="Pune")
+    reply, = await service.receive(cid, "Flat 302, Shanti Apartments, Sector 21, SBI ATM ke paas, pincode 41102")
+    assert "six-digit" in reply
+    service.tms.check_pincode.assert_not_awaited()
+    await service.receive(cid, "yes")
+    service.tms.check_pincode.side_effect = [False, True]
+    reply, = await service.receive(cid, "Sorry, 411020 hai")
+    assert "serviceable" in reply
+    reply, = await service.receive(cid, "Sorry, 411021 hai")
+    address = dict(line1="Flat 302, Shanti Apartments, Sector 21", landmark="SBI ATM",
+                   city="Pune", pincode="411021")
+    assert all(value in reply for value in address.values())
+    service.tms.update_address.assert_not_awaited()
+    with Session(service.engine) as db:
+        transcript = " ".join(db.scalars(select(Message.text)))
+        assert all(value not in transcript for value in address.values())
+    await service.receive(cid, "हाँ, सही है")
+    service.tms.update_address.assert_awaited_once_with("A1", "N1", **address)
+
+
+@pytest.mark.anyio
+async def test_missing_house_landmark_and_city(service):
+    cid, _ = await service.start(1, "N1", "en")
+    for message, expected in [("Rose Lane, pincode 600020", "house or flat"),
+                              ("B-17, Green Park Extension", "landmark"),
+                              ("Hanuman temple", "city"), ("Chennai", "B-17")]:
+        reply, = await service.receive(cid, message)
+        assert expected in reply
+    service.tms.update_address.assert_not_awaited()
+    await service.receive(cid, "ஆம், சரி")
+    service.tms.update_address.assert_awaited_once_with(
+        "A1", "N1", line1="B-17, Green Park Extension", landmark="Hanuman temple",
+        city="Chennai", pincode="600020")
+
+
+@pytest.mark.anyio
+async def test_abuse_closes_without_any_write(service):
+    cid, _ = await service.start(1, "N1", "en")
+    abuse = "You people are useless idiots, stop wasting my time"
+    assert not is_opt_out(abuse)
+    reply, = await service.receive(cid, abuse)
+    assert "Operations" in reply
+    assert await service.receive(cid, "yes") == []
+    assert await service.no_reply(cid) == []
+    assert service.tms.mock_calls == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("message", ["Give me a discount", "Can you refund me?", "தள்ளுபடி கொடுத்தால் வாங்குகிறேன்."])
+async def test_policy_cancels_pending_confirmation(service, message):
+    cid, _ = await service.start(1, "N1", "en")
+    await service.receive(cid, "tomorrow evening")
+    reply, = await service.receive(cid, message)
+    assert "can’t offer" in reply and "re-attempt or a return" in reply
+    await service.receive(cid, "yes")
+    assert service.tms.mock_calls == []
+
+
+@pytest.mark.anyio
+async def test_offtopic_then_refusal_and_replayed_confirmation(service, respx_mock):
+    route = respx_mock.post("https://api.openai.com/v1/chat/completions")
+    route.mock(side_effect=[httpx.Response(200, json=model_reply(a)) for a in ("off_topic", "rto")])
+    cid, _ = await service.start(1, "N1", "en")
+    reply, = await service.receive(cid, "Aaj match kaun jeeta?")
+    assert "this delivery" in reply
+    reply, = await service.receive(cid, "I never ordered this. Cancel it.")
+    assert "Return this parcel" in reply
+    service.tms.rto.assert_not_awaited()
+    replies = await asyncio.gather(service.receive(cid, "yes"), service.receive(cid, "yes"))
+    assert sum(map(len, replies)) == 1
+    service.tms.rto.assert_awaited_once_with("A1", "N1", reason="customer_requested_return")
+
+
+@pytest.mark.anyio
+async def test_reminder_cap_and_handoff(service):
+    cid, _ = await service.start(1, "N1", "ta")
+    assert len(await service.no_reply(cid)) == 1
+    assert await service.no_reply(cid) == []
+    assert await service.no_reply(cid) == []
+    assert stored(service, cid).status == "ops"
+    assert events(service, cid).count("reply:reminder") == 1
+    assert events(service, cid).count("handoff:no_reply") == 1
+    assert service.tms.mock_calls == []
+
+
+def test_upgrade_populated_phase_two_database(tmp_path):
+    engine = create_database_engine(f"sqlite:///{tmp_path / 'old.db'}")
+    with engine.begin() as cx:
+        cx.exec_driver_sql("CREATE TABLE conversations (id INTEGER PRIMARY KEY, shipment_id INTEGER, language TEXT, status TEXT, created_at DATETIME)")
+        cx.exec_driver_sql("CREATE TABLE timeline_events (id INTEGER PRIMARY KEY, shipment_id INTEGER, event_type TEXT, created_at DATETIME)")
+        cx.execute(text("INSERT INTO conversations (id, language, status) VALUES (1, 'hi', 'open')"))
+    initialize_database(engine)
+    initialize_database(engine)
+    with Session(engine) as db:
+        chat = db.get(Conversation, 1)
+        assert chat.status == "open" and chat.estimated_cost_inr == chat.input_tokens == 0
+    engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_serviceability_failure_during_an_edit_invalidates_old_confirmation(service):
+    cid, _ = await service.start(1, "N1", "en", city="Chennai")
+    await service.receive(cid, "Flat 1, near Lake, pincode 600020")
+    service.tms.check_pincode.side_effect = httpx.ReadTimeout("unavailable")
+    await service.receive(cid, "pincode 600021")
+    assert await service.receive(cid, "yes") == []
+    assert stored(service, cid).status == "ops"
+    service.tms.update_address.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_address_requires_actual_house_number_and_exact_pin(service, caplog):
+    caplog.set_level(logging.DEBUG)
+    cid, _ = await service.start(1, "N1", "en", city="Pune")
+    reply, = await service.receive(cid, "Sector 21, near Rose Garden, pincode 411021")
+    assert "house or flat" in reply
+    reply, = await service.receive(cid, "Flat 9, pincode 411021X")
+    assert "six-digit" in reply
+    service.tms.check_pincode.assert_not_awaited()
+    assert "Rose Garden" not in caplog.text and "411021" not in caplog.text
+
+
+@pytest.mark.anyio
+async def test_stale_confirmation_revalidates_date(service):
+    cid, _ = await service.start(1, "N1", "en")
+    await service.receive(cid, "tomorrow afternoon")
+    service.today = lambda: date(2026, 12, 25)
+    await service.receive(cid, "yes")
+    assert stored(service, cid).status == "collecting"
+    service.tms.reattempt.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_malformed_structured_output_records_usage_and_cannot_write(service, respx_mock):
+    result = model_reply("prepaid")
+    result["choices"][0]["message"]["content"] = '{"intent":"confirm","action":"prepaid"}'
+    respx_mock.post("https://api.openai.com/v1/chat/completions").respond(json=result)
+    cid, _ = await service.start(1, "N1", "en")
+    await service.receive(cid, "pay online")
+    await service.receive(cid, "yes")
+    assert stored(service, cid).input_tokens == 100
+    assert service.tms.mock_calls == []
+
+
+@pytest.mark.anyio
+async def test_address_rechecks_live_serviceability_on_confirmation(service, respx_mock, caplog):
+    caplog.set_level(logging.DEBUG)
+    settings = Settings(tms_base_url="https://tms.test", tms_api_key=SecretStr("mock-only"))
+    lookup = respx_mock.get("https://tms.test/v1/pincodes/600020").mock(side_effect=[
+        httpx.Response(200, json={"serviceable": True}),
+        httpx.Response(200, json={"serviceable": False}),
+    ])
+    async with TMSClient(settings) as tms:
+        agent = Orchestrator(service.engine, tms)
+        cid, _ = await agent.start(1, "N1", "en", city="Chennai")
+        reply, = await agent.receive(cid, "B-17, Green Park Extension, Hanuman temple அருகில், பின்கோடு 600020")
+        assert "B-17, Green Park Extension, Hanuman temple, Chennai, 600020" in reply
+        assert lookup.call_count == 1
+        reply, = await agent.receive(cid, "yes")
+        assert "six-digit" in reply
+        assert lookup.call_count == len(respx_mock.calls) == 2
+        assert stored(service, cid).status == "collecting"
+        assert "600020" not in caplog.text and "Hanuman temple" not in caplog.text

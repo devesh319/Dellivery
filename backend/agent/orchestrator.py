@@ -1,0 +1,281 @@
+"""Phase 3 service entry points. Each method returns customer-visible messages."""
+
+import asyncio
+from contextlib import asynccontextmanager, nullcontext
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Callable
+from weakref import WeakValueDictionary
+from zoneinfo import ZoneInfo
+
+import httpx
+from sqlalchemy import Engine, select
+from sqlalchemy.orm import Session
+
+from backend.agent import state_machine as rules
+from backend.agent.extractor import Extractor
+from backend.agent.prompts import OPENERS, REPLIES, localized
+from backend.config import Settings
+from backend.models import Conversation, Message, Shipment, TimelineEvent
+from backend.safety.pii import is_opt_out, mask_pii
+from backend.tms.client import TMSClient
+
+_locks = WeakValueDictionary()
+
+
+def _event(db: Session, chat: Conversation, kind: str) -> None:
+    db.add(TimelineEvent(shipment_id=chat.shipment_id, conversation_id=chat.id, event_type=kind))
+
+
+def _transition(db: Session, chat: Conversation, status: str) -> None:
+    if chat.status != status:
+        _event(db, chat, f"state:{chat.status}->{status}")
+        chat.status = status
+
+
+def _reply(db: Session, chat: Conversation, key: str, details: str = "") -> list[str]:
+    template = localized(REPLIES[key], chat.language)
+    # The private read-back goes to the customer only. The transcript is redacted.
+    transcript = template.format(details="[address]" if key == "confirm_address" else details)
+    db.add(Message(conversation_id=chat.id, role="agent", text=transcript))
+    _event(db, chat, f"reply:{key}")
+    return [template.format(details=details)]
+
+
+def _suppression(db: Session, shipment_id: int) -> Conversation | None:
+    return db.scalars(select(Conversation).where(
+        Conversation.shipment_id == shipment_id,
+        Conversation.status.in_(("opted_out", "stopping")),
+    ).limit(1)).first()
+
+
+class Orchestrator:
+    def __init__(self, engine: Engine, tms: TMSClient, *, settings: Settings | None = None,
+                 extractor: Extractor | None = None, today: Callable[[], date] | None = None):
+        self.engine = engine
+        self.tms = tms
+        self.settings = settings or Settings()
+        self.extractor = extractor or Extractor(self.settings)
+        self.today = today or (lambda: datetime.now(ZoneInfo("Asia/Kolkata")).date())
+
+    @asynccontextmanager
+    async def _transaction(self, *, shipment_id: int | None = None, chat_id: int | None = None):
+        # SQLite has one writer (and in-memory SQLite shares one connection).
+        # PostgreSQL serializes just the shipment, including all its conversations.
+        sqlite = self.engine.dialect.name == "sqlite"
+        lock = _locks.setdefault(self.engine, asyncio.Lock()) if sqlite else nullcontext()
+        async with lock:
+            with Session(self.engine, expire_on_commit=False) as db:
+                if sqlite:
+                    await asyncio.to_thread(lambda: db.connection().exec_driver_sql("BEGIN IMMEDIATE"))
+                else:
+                    target = shipment_id if chat_id is None else select(
+                        Conversation.shipment_id).where(Conversation.id == chat_id).scalar_subquery()
+                    await asyncio.to_thread(db.execute, select(Shipment.id).where(
+                        Shipment.id == target).with_for_update())
+                yield db
+                db.commit()
+
+    async def start(self, shipment_id: int, ndr_id: str, language: str, *,
+                    city: str | None = None) -> tuple[int, list[str]]:
+        if not ndr_id.strip():
+            raise ValueError("An NDR ID is required")
+        async with self._transaction(shipment_id=shipment_id) as db:
+            shipment = db.get(Shipment, shipment_id)
+            if shipment is None:
+                raise LookupError("Unknown shipment")
+            existing = _suppression(db, shipment_id) or db.scalar(select(Conversation).where(
+                Conversation.shipment_id == shipment_id, Conversation.ndr_id == ndr_id))
+            if existing:
+                return existing.id, []
+            chat = Conversation(shipment_id=shipment_id, ndr_id=ndr_id, language=language, city=city)
+            db.add(chat)
+            db.flush()
+            opener = localized(OPENERS.get(shipment.reason_code, REPLIES["redirect"]), language)
+            db.add(Message(conversation_id=chat.id, role="agent", text=opener))
+            _event(db, chat, "state:created->open")
+            _event(db, chat, "reply:opener")
+            return chat.id, [opener]
+
+    async def no_reply(self, chat_id: int) -> list[str]:
+        async with self._transaction(chat_id=chat_id) as db:
+            chat = db.get(Conversation, chat_id)
+            if chat is None:
+                raise LookupError("Unknown conversation")
+            if (_suppression(db, chat.shipment_id) or chat.status in rules.TERMINAL
+                    or chat.status == "writing"):
+                return []
+            if chat.reminder_sent:
+                chat.draft = None
+                _transition(db, chat, "ops")
+                _event(db, chat, "handoff:no_reply")
+                return []
+            chat.reminder_sent = True
+            return _reply(db, chat, "reminder")
+
+    async def receive(self, chat_id: int, text: str) -> list[str]:
+        async with self._transaction(chat_id=chat_id) as db:
+            chat = db.get(Conversation, chat_id)
+            if chat is None:
+                raise LookupError("Unknown conversation")
+            shipment_id = chat.shipment_id
+            stopped = _suppression(db, shipment_id)
+            if stopped:
+                if stopped.status != "stopping" or stopped.id != chat_id:
+                    return []
+            elif is_opt_out(text):
+                chat.draft = {"action": "opt_out"}
+                _transition(db, chat, "stopping")
+            elif chat.status in rules.TERMINAL:
+                return []
+            elif chat.status != "writing":
+                result = await self._turn(db, chat, text)
+                if result is not None:
+                    return result
+            # Persist authorized payload before sending. An uncertain write must
+            # retry the same NDR/action and payload, even after process restart.
+            pending_id = chat.id
+        return await self._finish_write(shipment_id, pending_id)
+
+    async def _turn(self, db: Session, chat: Conversation, text: str) -> list[str] | None:
+        draft = dict(chat.draft or {})
+        previous = draft.get("action")
+        today = self.today()
+        schedule = rules.local_schedule(text, today)
+        addr = rules.address_fields(text, draft.get("missing"))
+        address_turn = rules.address_clue(text) or (previous == "address" and bool(addr) and not schedule)
+        private = tuple(draft.get(field, "") for field in ("line1", "landmark", "city"))
+        safe_text = "address [redacted]" if address_turn else mask_pii(
+            text, private_values=(*private, chat.city or ""))
+        db.add(Message(conversation_id=chat.id, role="customer", text=safe_text))
+
+        edge = rules.edge_intent(text)
+        if edge:
+            chat.draft = None
+            _transition(db, chat, "abuse_closed" if edge == "abuse" else "open")
+            return _reply(db, chat, edge)
+        assent = rules.answer(text)
+        if assent in rules.YES:
+            if chat.status != "confirming":
+                return _reply(db, chat, draft.get("missing", "redirect"))
+            if previous == "reattempt" and not rules.valid_schedule(
+                    draft.get("date"), draft.get("slot"), self.today()):
+                chat.draft = {"action": previous}
+                _transition(db, chat, "collecting")
+                return _reply(db, chat, "schedule")
+            _transition(db, chat, "writing")
+            return None
+        if assent in rules.NO:
+            chat.draft = None
+            _transition(db, chat, "open")
+            return _reply(db, chat, "redirect")
+
+        if address_turn:
+            action = "address"
+        elif schedule and rules.schedule_only(text):
+            action = "reattempt"
+        else:
+            try:
+                result = await self.extractor.extract(safe_text, chat.language, today, previous)
+            except (ValueError, httpx.HTTPError, KeyError, TypeError):
+                chat.draft = None
+                _transition(db, chat, "ops")
+                _event(db, chat, "handoff:extraction_failed")
+                return _reply(db, chat, "ops")
+            usage = result.usage
+            chat.input_tokens += usage.prompt_tokens
+            chat.output_tokens += usage.completion_tokens
+            chat.estimated_cost_inr += (
+                usage.prompt_tokens * Decimal(str(self.settings.input_inr_per_million))
+                + usage.completion_tokens * Decimal(str(self.settings.output_inr_per_million))
+            ) / 1_000_000
+            _event(db, chat, "llm:extraction")
+            action = result.fields.intent if result.fields else "clarify"
+            if action == "reattempt":
+                for key in ("date", "slot"):
+                    value = getattr(result.fields, key)
+                    if value is not None:
+                        schedule.setdefault(key, value)
+
+        if action not in ("reattempt", "address", "prepaid", "rto"):
+            chat.draft = None
+            _transition(db, chat, "abuse_closed" if action == "abuse" else "open")
+            return _reply(db, chat, action if action in ("abuse", "policy") else "redirect")
+
+        return await self._propose(db, chat, action, schedule, addr, today)
+
+    async def _propose(self, db: Session, chat: Conversation, action: str, schedule: dict,
+                       addr: dict, today: date) -> list[str]:
+        draft = dict(chat.draft or {})
+        if action != draft.get("action"):
+            draft = {"action": action}
+        draft.pop("missing", None)
+        missing = None
+        if action == "reattempt":
+            draft.update(schedule)
+            if not rules.valid_schedule(draft.get("date"), draft.get("slot"), today):
+                missing = "schedule"
+        elif action == "address":
+            if chat.city:
+                draft.setdefault("city", chat.city)
+            draft.update(addr)
+            missing = rules.missing_address(draft)
+            if not missing:
+                try:
+                    serviceable = await self.tms.check_pincode(draft["pincode"])
+                except (httpx.HTTPError, ValueError):
+                    _event(db, chat, "pincode:lookup_failed")
+                    chat.draft = None
+                    _transition(db, chat, "ops")
+                    return _reply(db, chat, "ops")
+                if not serviceable:
+                    missing = "pincode"
+                    del draft["pincode"]
+        if missing:
+            draft["missing"] = missing
+        chat.draft = draft
+        _transition(db, chat, "collecting" if missing else "confirming")
+        if missing:
+            return _reply(db, chat, missing)
+        return _reply(db, chat, f"confirm_{action}", rules.summary(draft, chat.language))
+
+    async def _finish_write(self, shipment_id: int, chat_id: int) -> list[str]:
+        async with self._transaction(shipment_id=shipment_id) as db:
+            chat = db.get(Conversation, chat_id)
+            if chat.status not in ("writing", "stopping"):
+                return []
+            if chat.status == "writing" and _suppression(db, shipment_id):
+                return []
+            draft = chat.draft
+            action = draft["action"]
+            args = (chat.shipment.awb, chat.ndr_id)
+            _event(db, chat, f"write:{action}:attempt")
+            try:
+                if action == "address":
+                    await self.tms.update_address(*args, **{key: draft[key] for key in (
+                        "line1", "landmark", "city", "pincode")})
+                elif action == "reattempt":
+                    await self.tms.reattempt(*args, date=date.fromisoformat(draft["date"]),
+                                             slot=draft["slot"], note="")
+                elif action == "prepaid":
+                    await self.tms.prepaid(*args)
+                elif action == "rto":
+                    await self.tms.rto(*args, reason="customer_requested_return")
+                elif action == "opt_out":
+                    await self.tms.opt_out(*args)
+                else:
+                    raise RuntimeError("Unknown pending action")
+            except (httpx.HTTPError, ValueError) as exc:
+                _event(db, chat, f"write:{action}:failed")
+                if isinstance(exc, ValueError) and action in ("address", "reattempt"):
+                    missing = "pincode" if action == "address" else "schedule"
+                    chat.draft = {**draft, "missing": missing}
+                    _transition(db, chat, "collecting")
+                    return _reply(db, chat, missing)
+                # Preserve the intent and failure event for a later retry.
+                db.commit()
+                raise RuntimeError("TMS write pending retry") from None
+            _event(db, chat, f"write:{action}:success")
+            chat.draft = None
+            _transition(db, chat, "opted_out" if action == "opt_out" else "resolved")
+            return _reply(db, chat, "stopped" if action == "opt_out" else "done")

@@ -1,0 +1,144 @@
+"""Local parsing and decision rules. Only a later, standalone assent authorizes a write."""
+
+import re
+from datetime import date, timedelta
+
+from backend.agent.prompts import localized
+from backend.safety.pii import normalized
+
+SLOTS = {
+    "morning": ("morning", "सुबह", "subah", "காலை"),
+    "afternoon": ("afternoon", "दोपहर", "dopahar", "மதியம்"),
+    "evening": ("evening", "शाम", "shaam", "மாலை"),
+}
+WEEKDAYS = (
+    ("monday", "सोमवार", "somvar", "திங்கள்"),
+    ("tuesday", "मंगलवार", "mangalvar", "செவ்வாய்"),
+    ("wednesday", "बुधवार", "budhvar", "புதன்"),
+    ("thursday", "गुरुवार", "guruvar", "வியாழன்"),
+    ("friday", "शुक्रवार", "shukravar", "வெள்ளி"),
+    ("saturday", "शनिवार", "shanivar", "சனி"),
+    ("sunday", "रविवार", "ravivar", "ஞாயிறு", "ஞாயிற்றுக்கிழமை"),
+)
+TERMINAL = {"resolved", "ops", "abuse_closed", "opted_out"}
+YES = {"yes", "yes correct", "correct", "confirm", "confirmed", "yes please", "yes confirm",
+       "ok", "okay", "हाँ", "हां", "हाँ सही है", "हां सही है", "जी हाँ", "haan", "haan sahi hai",
+       "haan theek hai", "ஆம்", "ஆம் சரி", "சரி"}
+NO = {"no", "nope", "no thanks", "नहीं", "नहीं जी", "nahi", "nahin", "இல்லை", "வேண்டாம்"}
+
+
+def answer(text: str) -> str:
+    return " ".join(re.sub(r"[,!?.।]+", " ", normalized(text)).split())
+
+
+def edge_intent(text: str) -> str | None:
+    text = normalized(text)
+    if re.search(r"\b(idiots?|useless|stupid|morons?|bewakoof|bakwas|bakwaas)\b|बेवकूफ|बेकार|मूर्ख|பயனற்ற|முட்டாள்", text):
+        return "abuse"
+    if re.search(r"\b(discounts?|refunds?|free delivery|chhoot|chhut)\b|छूट|रिफंड|मुफ़्त|मुफ्त|தள்ளுபடி|இலவச|பணத்தைத் திருப்பி", text):
+        return "policy"
+    return None
+
+
+def valid_schedule(day: str | None, slot: str | None, today: date) -> bool:
+    try:
+        wanted = date.fromisoformat(day or "")
+    except ValueError:
+        return False
+    return 1 <= (wanted - today).days <= 3 and wanted.weekday() != 6 and slot in SLOTS
+
+
+def schedule_only(text: str) -> bool:
+    """Allow the local fast path only for an unambiguous date/slot answer."""
+    words = r"day after tomorrow|tomorrow|today|parso[n]?|kal|aaj|परसों|कल|आज|நாளைமறுநாள்|நாளைக்கு|நாளை|இன்று"
+    words += "|" + "|".join(word for variants in WEEKDAYS for word in variants)
+    slots = "|".join(word for variants in SLOTS.values() for word in variants)
+    return bool(re.fullmatch(rf"(?:{words}|[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}})?\s*"
+                             rf"(?:(?:{slots}|night|raat|रात|இரவு))?[.!।]?", normalized(text)))
+
+
+def local_schedule(text: str, today: date) -> dict:
+    text = normalized(text)
+    result = {}
+    if match := re.search(r"\b[0-9]{4}-[0-9]{2}-[0-9]{2}\b", text):
+        result["date"] = match[0]
+    else:
+        for offset, words in [(2, ("day after tomorrow", "parso", "parson", "परसों", "நாளை மறுநாள்", "நாளைமறுநாள்")),
+                              (1, ("tomorrow", "kal", "कल", "நாளை", "நாளைக்கு")),
+                              (0, ("today", "aaj", "आज", "இன்று"))]:
+            if any(re.search(rf"(?<!\w){word}(?!\w)", text) for word in words):
+                result["date"] = (today + timedelta(days=offset)).isoformat()
+                break
+    if "date" not in result:
+        for weekday, variants in enumerate(WEEKDAYS):
+            if any(re.search(rf"(?<!\w){word}(?!\w)", text) for word in variants):
+                offset = (weekday - today.weekday()) % 7 or 7
+                result["date"] = (today + timedelta(days=offset)).isoformat()
+                break
+    for slot, variants in SLOTS.items():
+        if any(word in text for word in variants):
+            result["slot"] = slot
+            break
+    if re.search(r"\bnight\b|रात|\braat\b|இரவு", text):
+        result["slot"] = "invalid"
+    return result
+
+
+_UNIT = r"(?:[A-Z]{1,3}[-/ ])?\d{1,5}[A-Za-z]?(?:[-/]\d+[A-Za-z]?)?(?!\w)"
+# A numbered sector or road in the middle of a sentence is not a house number.
+_HOUSE = re.compile(
+    rf"(?<!\w)(?:house|flat|plot|door|unit|h\.?\s*no\.?|मकान|फ़्लैट|வீடு)\s*"
+    rf"(?:no\.?\s*)?[#:]?\s*{_UNIT}|(?:^|(?<=[,.;।]))\s*{_UNIT}", re.I)
+_PIN = re.compile(r"(?<!\w)(?:pin(?:\s?code)?|पिनकोड|पिन कोड|பின்கோடு)\s*[:=-]?\s*([0-9][\w/-]*)", re.I)
+_LANDMARK = re.compile(r"(?:\b(?:near|opposite|beside|landmark)\b\s*[:=-]?\s*([^,;]+)|"
+                       r"([^,;]+?)\s+(?:ke paas|के पास|அருகில்))", re.I)
+_CITY = re.compile(r"(?:^|[,;]\s*)city\s*[:=-]\s*([^,;]+)", re.I)
+
+
+def address_clue(text: str) -> bool:
+    return bool(_PIN.search(text) or (_HOUSE.search(text) and _LANDMARK.search(text))
+                or re.search(r"\b(address|flat|pincode|landmark)\b|पता|முகவரி", text, re.I))
+
+
+def address_fields(text: str, missing: str | None) -> dict:
+    """Keep PII local. Extract supplied fields only, preserving partial corrections."""
+    if missing == "pincode" and re.fullmatch(r"[0-9][\w/-]*", text.strip()):
+        return {"pincode": text.strip()}
+    fields = {}
+    pin = _PIN.search(text) or re.search(r"(?<!\w)([0-9]{5,}[\w/-]*)(?!\w)", text)
+    if pin:
+        fields["pincode"] = pin[1]
+        text = text[:pin.start()] + text[pin.end():]
+    city = _CITY.search(text)
+    if city:
+        fields["city"] = city[1].strip()
+        text = text[:city.start()] + text[city.end():]
+    landmark = _LANDMARK.search(text)
+    if landmark:
+        fields["landmark"] = (landmark[1] or landmark[2]).strip(" .,।")
+        text = text[:landmark.start()] + text[landmark.end():]
+    house = _HOUSE.search(text)
+    if house:
+        fields["line1"] = text[house.start():].strip(" ,.;।")
+    if not fields and missing in ("city", "landmark") and text.strip():
+        fields[missing] = text.strip()
+    return fields
+
+
+def missing_address(draft: dict) -> str | None:
+    if not re.fullmatch(r"[0-9]{6}", draft.get("pincode", "")):
+        return "pincode"
+    if not _HOUSE.match(draft.get("line1", "")):
+        return "line1"
+    for field in ("landmark", "city"):
+        if not draft.get(field, "").strip():
+            return field
+    return None
+
+
+def summary(draft: dict, language: str) -> str:
+    if draft["action"] == "address":
+        return ", ".join(draft[key] for key in ("line1", "landmark", "city", "pincode"))
+    if draft["action"] == "reattempt":
+        return f"{draft['date']} ({localized(SLOTS[draft['slot']], language)})"
+    return ""

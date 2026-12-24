@@ -13,11 +13,11 @@
 - [x] Write `pytest` + `respx` unit tests simulating 500s, 429s, pagination, and dropped write responses.
 
 ## Phase 3: Safety Layer & Conversation Agent (`backend/safety/`, `backend/agent/`)
-- [ ] Build PII masker (phone, name, address) for LLM prompts and logs.
-- [ ] Build deterministic `"STOP"` / opt-out interceptor.
-- [ ] Build reason-specific openers for all 5 `reason_code` values in EN, HI, Hinglish, TA.
-- [ ] Build structured-output LLM extractor + deterministic state machine (Sunday/slot validator, pincode validator, confirmation gate, abuse/discount/off-topic handlers, 1-reminder cap).
-- [ ] Log every step to `timeline_events` and track token cost in ₹.
+- [x] Build PII masker (phone, name, address) for LLM prompts and logs.
+- [x] Build deterministic `"STOP"` / opt-out interceptor.
+- [x] Build reason-specific openers for all 5 `reason_code` values in EN, HI, Hinglish, TA.
+- [x] Build structured-output LLM extractor + deterministic state machine (Sunday/slot validator, pincode validator, confirmation gate, abuse/discount/off-topic handlers, 1-reminder cap).
+- [x] Log every step to `timeline_events` and track token cost in ₹.
 
 ## Phase 4: Eval Hooks & Offline Benchmark
 - [ ] Implement `POST /api/eval/conversations` and synchronous `POST /api/eval/conversations/{id}/messages` behind `ENABLE_EVAL_HOOKS=true`.
