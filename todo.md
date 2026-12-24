@@ -7,10 +7,10 @@
 - [x] Add healthcheck endpoint `GET /health` and basic DB test.
 
 ## Phase 2: Resilient TMS Client (`backend/tms/client.py`)
-- [ ] Implement per-key rate limiter (< 30 RPM), exponential backoff with jitter, and 50/page pagination.
-- [ ] Implement deterministic `Idempotency-Key` headers for all write-backs (reattempt, address update, prepaid, RTO, opt-out).
-- [ ] Implement pincode serviceability check.
-- [ ] Write `pytest` + `respx` unit tests simulating 500s, 429s, pagination, and dropped write responses.
+- [x] Implement per-key rate limiter (< 30 RPM), exponential backoff with jitter, and 50/page pagination.
+- [x] Implement deterministic `Idempotency-Key` headers for all write-backs (reattempt, address update, prepaid, RTO, opt-out).
+- [x] Implement pincode serviceability check.
+- [x] Write `pytest` + `respx` unit tests simulating 500s, 429s, pagination, and dropped write responses.
 
 ## Phase 3: Safety Layer & Conversation Agent (`backend/safety/`, `backend/agent/`)
 - [ ] Build PII masker (phone, name, address) for LLM prompts and logs.
