@@ -1,10 +1,10 @@
 # Implementation Checklist
 
 ## Phase 1: Scaffold & Database
-- [ ] Initialize Python project with `uv` (`pyproject.toml`, FastAPI app, `.env.example`).
-- [ ] Add `docs/discovery.md`.
-- [ ] Create SQLAlchemy models: `shipments`, `conversations`, `messages`, `timeline_events`.
-- [ ] Add healthcheck endpoint `GET /health` and basic DB test.
+- [x] Initialize Python project with `uv` (`pyproject.toml`, FastAPI app, `.env.example`).
+- [x] Add `docs/discovery.md`.
+- [x] Create SQLAlchemy models: `shipments`, `conversations`, `messages`, `timeline_events`.
+- [x] Add healthcheck endpoint `GET /health` and basic DB test.
 
 ## Phase 2: Resilient TMS Client (`backend/tms/client.py`)
 - [ ] Implement per-key rate limiter (< 30 RPM), exponential backoff with jitter, and 50/page pagination.
