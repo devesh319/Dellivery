@@ -66,6 +66,13 @@ function ownership(chat) {
   return chat.status === 'ops' ? 'Awaiting Ops' : 'AI handling'
 }
 
+function tone(chat) {
+  if (!chat || closedStatuses.includes(chat.status)) return 'done'
+  if (chat.status === 'writing') return 'wait'
+  if (chat.human_takeover) return 'human'
+  return chat.status === 'ops' ? 'ops' : 'ai'
+}
+
 function MessageList({ messages, simulator = false, previews = {} }) {
   const end = useRef(null)
   const lastId = messages.at(-1)?.id
@@ -171,7 +178,7 @@ function ShipmentDetail({ awb, onClose, refreshList }) {
       {!shipment && !detail.error && <p className="empty">Loading shipment…</p>}
       {shipment && <>
         {chat && <div className="detail-actions">
-          <span className={`pill ${chat.human_takeover ? 'human' : ''}`}>{ownership(chat)}</span>
+          <span className="pill" data-tone={tone(chat)}>{ownership(chat)}</span>
           <a href={`/chat/${chat.id}`} target="_blank" rel="noreferrer">Open customer chat ↗</a>
           {chat.status === 'writing' && !chat.human_takeover && !closed &&
             <button className="primary" disabled={!!pending} onClick={() => perform('retry-write', {})}>
@@ -225,11 +232,15 @@ function OpsConsole() {
         </span>
       </header>
       <main className="workspace mx-auto w-full">
-        <h1>Ops Console</h1>
+        <div className="page-title">
+          <h1>Ops Console</h1>
+          <p>Follow failed deliveries and step in when a customer needs a person.</p>
+        </div>
         <section className="kpis grid" aria-label="Pilot metrics">
           {kpis.map(([key, title, format]) => {
             const value = metrics.data?.[key]
-            return <div className="kpi" key={key}>
+            return <div className="kpi" key={key} data-key={key}
+              style={key === 'rescued_pct' ? { '--pct': `${value ?? 0}%` } : undefined}>
               <p>{title}</p>
               <strong>{value == null ? '—' : format.format(key === 'rescued_pct' ? value / 100 : value)}</strong>
             </div>
@@ -272,7 +283,7 @@ function OpsConsole() {
                       <td>{label(row.reason_code)}</td>
                       <td><span className="pill">{label(row.status)}</span></td>
                       <td>{filterLabel('language', row.latest_conversation?.language) ?? '—'}</td>
-                      <td><span className={`pill ${row.latest_conversation?.human_takeover ? 'human' : ''}`}>{ownership(row.latest_conversation)}</span></td>
+                      <td><span className="pill" data-tone={tone(row.latest_conversation)}>{ownership(row.latest_conversation)}</span></td>
                     </tr>
                   ))}
                 </tbody>
