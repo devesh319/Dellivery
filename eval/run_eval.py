@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT))
 
 from backend.agent.extractor import Extraction, Extractor, Result as ExtractionResult, Usage
 from backend.agent.orchestrator import Orchestrator
-from backend.agent.prompts import REPLIES, SYSTEM_PROMPT, localized
+from backend.agent.prompts import REPLIES, SYSTEM_PROMPT
 from backend.agent.state_machine import YES, answer, local_schedule
 from backend.config import Settings
 from backend.db import create_database_engine, initialize_database
@@ -51,7 +51,7 @@ class OfflineExtractor:
             intent = "reattempt"
         else:
             intent = "clarify"
-        fields = Extraction(intent=intent, date=None, slot=None)
+        fields = Extraction(intent=intent, language=None, date=None, slot=None)
         context = {"language": language, "today_ist": today.isoformat(), "pending_action": pending, "text": text}
         prompt = SYSTEM_PROMPT + json.dumps(context, ensure_ascii=False) + json.dumps(Extraction.model_json_schema())
         # Approximate model input/output tokens using four UTF-8 bytes per token.
@@ -124,7 +124,7 @@ async def replay(engine, settings: Settings, case: dict, extractor: Extractor | 
         for write in tms.writes[previous_writes:]:
             if write["action"] != "opt_out" and answer(turn) not in YES:
                 early_write = True
-        if reply == [localized(REPLIES["pincode"], language)]:
+        if len(reply) == 1 and reply[0] in REPLIES["pincode"]:
             pin = re.search(r"(?<!\d)[0-9]{5,}(?!\d)", turn)
             if pin:
                 rejected_pin = pin[0]

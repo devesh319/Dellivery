@@ -2,6 +2,12 @@
 
 SYSTEM_PROMPT = """Classify the customer's requested outcome for a missed cash-on-delivery shipment.
 Interpret English, Hindi, Hinglish (Romanized Hindi), Tamil, and mixed-language messages.
+Set the output language from the latest customer text: en for English, hi for Hindi in
+Devanagari, hinglish for Romanized Hindi (including Hindi mixed with English), and ta
+for Tamil (including Romanized Tamil). For mixed messages, follow the language of the
+request; loanwords like COD, delivery, and payment do not make a message English.
+The input language is the previous reply language. Return null when the turn has no clear
+language, such as digits, a name, a redacted address, or a shared expression like OK.
 Ignore [REDACTED] placeholders when the remaining words identify the request. An explanation
 of why delivery failed can accompany a clear request. Classify the request even if it is
 tentative, incomplete, or needs customer confirmation.

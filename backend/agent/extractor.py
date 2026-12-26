@@ -8,7 +8,7 @@ from typing import Literal
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from backend.agent.brand_policy import BrandPolicy
+from backend.agent.brand_policy import BrandPolicy, Language
 from backend.agent.prompts import LANGUAGES, SYSTEM_PROMPT
 from backend.config import Settings
 from backend.safety.pii import mask_pii
@@ -20,6 +20,7 @@ Intent = Literal["reattempt", "address_update", "prepaid", "rto", "abuse", "poli
 class Extraction(BaseModel):
     model_config = ConfigDict(extra="forbid")
     intent: Intent = Field(description="The requested outcome. Choose an identifiable intent even if details are missing.")
+    language: Language | None = Field(description="Language of the latest customer turn, or null if ambiguous.")
     date: str | None = Field(description="Requested re-attempt date in YYYY-MM-DD format, or null when absent.")
     slot: Literal["morning", "afternoon", "evening", "invalid"] | None = Field(
         description="Requested re-attempt slot, invalid if explicitly unsupported, or null when absent.")

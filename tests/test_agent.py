@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from backend.agent.brand_policy import BRANDS, brand_policy
 from backend.agent.orchestrator import Orchestrator
-from backend.agent.prompts import LANGUAGES, OPENERS
+from backend.agent.prompts import LANGUAGES, OPENERS, REPLIES, localized
 from backend.config import Settings
 from backend.db import create_database_engine, initialize_database
 from backend.models import Conversation, Message, Shipment, TimelineEvent
@@ -52,9 +52,9 @@ def events(service, chat_id):
             TimelineEvent.conversation_id == chat_id).order_by(TimelineEvent.id)))
 
 
-def model_reply(intent, *, day=None, slot=None):
+def model_reply(intent, *, language=None, day=None, slot=None):
     return {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(
-        {"intent": intent, "date": day, "slot": slot})}}],
+        {"intent": intent, "language": language, "date": day, "slot": slot})}}],
         "usage": {"prompt_tokens": 100, "completion_tokens": 20}}
 
 
@@ -78,7 +78,7 @@ def test_all_pilot_brand_profiles_load():
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("request_text", [
-    "Can I pay online?",
+    "ஆன்லைனில் பணம் செலுத்தலாமா?",
     "Change my address to Flat 302, Rose Lane, near the post office, Pune 411027",
 ])
 async def test_brand_policy_blocks_model_and_local_actions(service, respx_mock, monkeypatch, request_text):
@@ -92,9 +92,11 @@ async def test_brand_policy_blocks_model_and_local_actions(service, respx_mock, 
     cid, opener = await service.start(1, "N1", "ta")
     assert opener == ["How can I help with this delivery?"]
     assert stored(service, cid).language == "en"
-    model = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(json=model_reply("prepaid"))
+    model = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        json=model_reply("prepaid", language="ta"))
     assert await service.receive(cid, request_text) == ["I’ve passed this delivery to Operations."]
-    if request_text == "Can I pay online?":
+    assert stored(service, cid).language == "en"
+    if request_text.startswith("ஆன்லைனில்"):
         prompt, turn = json.loads(model.calls.last.request.content)["messages"]
         assert profile.tone in prompt["content"]
         assert json.loads(prompt["content"].splitlines()[-1]) == {
@@ -180,7 +182,9 @@ async def test_stop_is_immediate_and_durable(service, stop):
     cid, _ = await service.start(1, "N1", "hinglish")
     sibling, _ = await service.start(1, "N2", "en")
     await service.receive(cid, "tomorrow morning")
-    assert len(await service.receive(cid, stop)) == 1
+    language = {"stop bhejna band karo": "hinglish", "संदेश भेजना बंद करो": "hi",
+                "செய்திகள் அனுப்ப வேண்டாம்": "ta"}.get(stop, "en")
+    assert await service.receive(cid, stop) == [localized(REPLIES["stopped"], language)]
     service.tms.opt_out.assert_awaited_once_with("A1", "N1")
     restarted = Orchestrator(service.engine, service.tms)
     for chat_id in (cid, sibling):
@@ -216,7 +220,7 @@ async def test_invalid_schedule_and_confirmation_gate(service, invalid):
     await service.receive(cid, "yes")
     service.tms.reattempt.assert_not_called()
     reply, = await service.receive(cid, "parso subah")
-    assert "2026-12-26" in reply and "morning" in reply
+    assert "2026-12-26" in reply and "subah" in reply
     reply, = await service.receive(cid, "tomorrow evening")
     assert "2026-12-25" in reply and "evening" in reply
     service.tms.reattempt.assert_not_called()
@@ -233,23 +237,61 @@ async def test_invalid_schedule_and_confirmation_gate(service, invalid):
     ("ta", "ஞாயிறு காலை", "ஞாயிற்றுக்கிழமை தவிர"),
 ])
 async def test_schedule_validation_is_localized(service, language, sunday, guidance):
-    cid, _ = await service.start(1, "N1", language)
+    cid, _ = await service.start(1, "N1", "en")
     reply, = await service.receive(cid, sunday)
     assert guidance in reply
-    assert await service.receive(cid, "2026-12-28 morning") == [reply]
+    assert stored(service, cid).language == language
+    assert await service.receive(cid, "2026-12-28") == [reply]
+    assert await service.receive(cid, "2026-12-28 morning") == [REPLIES["schedule"][0]]
     service.tms.reattempt.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_language_follows_model_turns_in_one_conversation(service, respx_mock):
+    turns = [
+        ("क्या मैं ऑनलाइन भुगतान कर सकता हूँ?", "hi"),
+        ("Online payment ho payegi?", "hinglish"),
+        ("ஆன்லைனில் பணம் செலுத்தலாமா?", "ta"),
+        ("Can I pay online?", "en"),
+    ]
+    model = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(side_effect=[
+        httpx.Response(200, json=model_reply("prepaid", language=language)) for _, language in turns
+    ])
+    cid, opener = await service.start(1, "N1", "en")
+    assert opener == [localized(OPENERS["ADDRESS_ISSUE"], "en")]
+    previous = "en"
+    for customer_text, language in turns:
+        assert await service.receive(cid, customer_text) == [localized(REPLIES["confirm_prepaid"], language)]
+        assert stored(service, cid).language == language
+        payload = json.loads(model.calls.last.request.content)
+        assert json.loads(payload["messages"][1]["content"])["language"] == previous
+        previous = language
+    service.tms.prepaid.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_local_address_turns_keep_language_until_customer_switches(service):
+    cid, _ = await service.start(1, "N1", "en", city="Pune")
+    assert await service.receive(cid, "मेरा पता बदलना है") == [localized(REPLIES["pincode"], "hi")]
+    assert await service.receive(cid, "411021") == [localized(REPLIES["line1"], "hi")]
+    assert await service.receive(cid, "Flat 2, near Park") == [
+        localized(REPLIES["confirm_address"], "hi").format(details="Flat 2, Park, Pune, 411021")
+    ]
+    service.tms.update_address.assert_not_awaited()
+    assert await service.receive(cid, "ஆம் சரி") == [localized(REPLIES["done"], "ta")]
+    service.tms.update_address.assert_awaited_once()
 
 
 @pytest.mark.anyio
 async def test_address_correction_and_check_before_confirm(service):
     cid, _ = await service.start(1, "N1", "en", city="Pune")
     reply, = await service.receive(cid, "Flat 302, Shanti Apartments, Sector 21, SBI ATM ke paas, pincode 41102")
-    assert "six-digit" in reply
+    assert reply == localized(REPLIES["pincode"], "hinglish")
     service.tms.check_pincode.assert_not_awaited()
     await service.receive(cid, "yes")
     service.tms.check_pincode.side_effect = [False, True]
     reply, = await service.receive(cid, "Sorry, 411020 hai")
-    assert "serviceable" in reply
+    assert reply == localized(REPLIES["pincode"], "hinglish")
     reply, = await service.receive(cid, "Sorry, 411021 hai")
     address = dict(line1="Flat 302, Shanti Apartments, Sector 21", landmark="SBI ATM",
                    city="Pune", pincode="411021")
@@ -302,12 +344,15 @@ async def test_abuse_closes_without_any_write(service):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("message", ["Give me a discount", "Can you refund me?", "தள்ளுபடி கொடுத்தால் வாங்குகிறேன்."])
-async def test_policy_cancels_pending_confirmation(service, message):
+@pytest.mark.parametrize(("message", "language"), [
+    ("Give me a discount", "en"), ("Can you refund me?", "en"),
+    ("தள்ளுபடி கொடுத்தால் வாங்குகிறேன்.", "ta"),
+])
+async def test_policy_cancels_pending_confirmation(service, message, language):
     cid, _ = await service.start(1, "N1", "en")
     await service.receive(cid, "tomorrow evening")
     reply, = await service.receive(cid, message)
-    assert "can’t offer" in reply and "re-attempt or a return" in reply
+    assert reply == localized(REPLIES["policy"], language)
     await service.receive(cid, "yes")
     assert service.tms.mock_calls == []
 
@@ -315,10 +360,13 @@ async def test_policy_cancels_pending_confirmation(service, message):
 @pytest.mark.anyio
 async def test_offtopic_then_refusal_and_replayed_confirmation(service, respx_mock):
     route = respx_mock.post("https://api.openai.com/v1/chat/completions")
-    route.mock(side_effect=[httpx.Response(200, json=model_reply(a)) for a in ("off_topic", "rto")])
+    route.mock(side_effect=[
+        httpx.Response(200, json=model_reply("off_topic", language="hinglish")),
+        httpx.Response(200, json=model_reply("rto", language="en")),
+    ])
     cid, _ = await service.start(1, "N1", "en")
     reply, = await service.receive(cid, "Aaj match kaun jeeta?")
-    assert "this delivery" in reply
+    assert reply == localized(REPLIES["redirect"], "hinglish")
     reply, = await service.receive(cid, "I never ordered this. Cancel it.")
     assert "Return this parcel" in reply
     service.tms.rto.assert_not_awaited()
@@ -399,7 +447,7 @@ async def test_structured_intents_reach_the_correct_confirmation_path(
 ):
     schedule = {"day": "2026-12-26", "slot": "evening"} if intent == "reattempt" else {}
     route = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
-        json=model_reply(intent, **schedule))
+        json=model_reply(intent, language=language, **schedule))
     cid, _ = await service.start(1, "N1", language, city="Chennai")
     await service.receive(cid, customer_text)
 
@@ -411,7 +459,7 @@ async def test_structured_intents_reach_the_correct_confirmation_path(
     with Session(service.engine) as db:
         assert db.scalar(select(Message.text).filter_by(conversation_id=cid, role="customer")) == customer_text
     assert intent in schema["properties"]["intent"]["enum"]
-    assert set(schema["required"]) == {"intent", "date", "slot"}
+    assert set(schema["required"]) == {"intent", "language", "date", "slot"}
     assert schema["additionalProperties"] is False
     assert stored(service, cid).draft["action"] == action
     if action == "address":

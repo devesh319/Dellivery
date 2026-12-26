@@ -169,7 +169,7 @@ def test_ops_retries_only_the_confirmed_reattempt_after_tms_500(settings, respx_
         assert client.post(retry_url).status_code == 204
         history = client.get("/api/ops/shipments/TARGET").json()
         assert history["latest_conversation"]["status"] == "resolved"
-        assert history["messages"][-1]["text"] == localized(REPLIES["done"], "hi")
+        assert history["messages"][-1]["text"] == localized(REPLIES["done"], "en")
         assert [event["event_type"] for event in history["timeline_events"][-3:]] == [
             "write:reattempt:success", "state:writing->resolved", "reply:done",
         ]

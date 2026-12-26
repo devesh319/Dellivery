@@ -31,6 +31,32 @@ def answer(text: str) -> str:
     return " ".join(re.sub(r"[,!?.।]+", " ", normalized(text)).split())
 
 
+_HINDI = re.compile(r"[\u0904-\u0939\u0958-\u0961]")
+_TAMIL = re.compile(r"[\u0b85-\u0bb9]|\b(?:venum|vendum|vendam|naalaikku|naalai|eppo|anuppunga|pannunga|maathunga|enakku)\b")
+_HINGLISH = re.compile(
+    r"\b(?:aaj|kal|parso[n]?|raat|haan|nahi[n]?|chahiye|wapas|bhej(?:o|na)?|karo|kar do|"
+    r"mera|meri|mere|mujhe|ke paas|hai|theek hai|band karo|bewakoof|bakwa{1,2}s|bekaar|pagal|chh(?:oo|u)t)\b"
+)
+_ENGLISH = re.compile(r"\b(?:i|you|my|your|give me|change the|change this|need to|can we|send it|come back)\b")
+_HINGLISH_SCHEDULE = {variants[2] for variants in (*SLOTS.values(), *WEEKDAYS)}
+
+
+def local_language(text: str, *, is_schedule: bool = False) -> str | None:
+    """Recognize language cues on local turns without treating address labels as prose."""
+    text = normalized(text)
+    if _TAMIL.search(text):
+        return "ta"
+    if _HINDI.search(text):
+        return "hi"
+    if _HINGLISH.search(text) or (is_schedule and _HINGLISH_SCHEDULE.intersection(answer(text).split())):
+        return "hinglish"
+    assent = answer(text)
+    if (assent in (YES | NO) - {"ok", "okay"} or _ENGLISH.search(text)
+            or (is_schedule and re.search(r"[a-z]", text))):
+        return "en"
+    return None
+
+
 def edge_intent(text: str) -> str | None:
     text = normalized(text)
     if re.search(r"\b(idiots?|useless|stupid|morons?|bewakoof|bakwa{1,2}s|bekaar|pagal|go to hell)\b"

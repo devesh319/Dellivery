@@ -40,6 +40,12 @@ def _transition(db: Session, chat: Conversation, status: str) -> None:
         chat.status = status
 
 
+def _update_language(chat: Conversation, language: str | None) -> None:
+    if language is not None:
+        brand = brand_policy(chat.shipment.brand)
+        chat.language = brand.language_for(language) if brand is not None else language
+
+
 def _reply(db: Session, chat: Conversation, key: str, details: str = "") -> list[str]:
     brand = brand_policy(chat.shipment.brand)
     variants = REPLIES[key]
@@ -201,6 +207,7 @@ class Orchestrator:
             elif is_opt_out(text):
                 if capture_handoff:
                     db.add(Message(conversation_id=chat.id, role="customer", text="STOP"))
+                _update_language(chat, rules.local_language(text))
                 chat.draft = {"action": "opt_out"}
                 _transition(db, chat, "stopping")
             elif chat.human_takeover or (capture_handoff and chat.status == "ops"):
@@ -223,6 +230,9 @@ class Orchestrator:
         brand = brand_policy(chat.shipment.brand)
         today = self.today()
         schedule = rules.local_schedule(text, today)
+        schedule_only = bool(schedule) and rules.schedule_only(text)
+        prior_language = chat.language
+        _update_language(chat, rules.local_language(text, is_schedule=schedule_only))
         addr = rules.address_fields(text, draft.get("missing"))
         address_turn = rules.address_clue(text) or (previous == "address" and bool(addr) and not schedule)
         private = tuple(draft.get(field, "") for field in ("line1", "landmark", "city"))
@@ -255,15 +265,15 @@ class Orchestrator:
 
         if address_turn:
             action = "address"
-        elif schedule and rules.schedule_only(text):
+        elif schedule_only:
             action = "reattempt"
         else:
             try:
                 if brand is None:
-                    result = await self.extractor.extract(safe_text, chat.language, today, previous)
+                    result = await self.extractor.extract(safe_text, prior_language, today, previous)
                 else:
                     result = await self.extractor.extract(
-                        safe_text, brand.language_for(chat.language), today, previous, brand=brand)
+                        safe_text, brand.language_for(prior_language), today, previous, brand=brand)
             except (ValueError, httpx.HTTPError, KeyError, TypeError):
                 chat.draft = None
                 _transition(db, chat, "ops")
@@ -279,6 +289,8 @@ class Orchestrator:
             _event(db, chat, "llm:extraction")
             if result.issue:
                 _event(db, chat, f"llm:{result.issue}")
+            if result.fields:
+                _update_language(chat, result.fields.language)
             action = result.fields.intent if result.fields else "clarify"
             if action == "address_update":
                 action = "address"
