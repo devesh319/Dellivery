@@ -1,9 +1,10 @@
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import URL, inspect, select
+from sqlalchemy import URL, event, inspect, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+import backend.db as db_module
 from backend.config import Settings
 from backend.main import create_app
 from backend.models import Conversation, Message, Shipment, TimelineEvent
@@ -17,10 +18,47 @@ def app(tmp_path):
 
 def test_health(app):
     with TestClient(app) as client:
-        response = client.get("/health")
+        queries = []
+
+        def record_query(*_args):
+            queries.append(True)
+
+        event.listen(app.state.db_engine, "before_cursor_execute", record_query)
+        try:
+            response = client.get("/health")
+        finally:
+            event.remove(app.state.db_engine, "before_cursor_execute", record_query)
 
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
+    assert queries == []
+
+
+@pytest.mark.parametrize(
+    "raw_url, expected_driver, expects_prepare_disabled",
+    [
+        ("postgres://u:p@ep-test-pooler.ap-southeast-1.aws.neon.tech/db?sslmode=require", "postgresql+psycopg", True),
+        ("postgresql://u:p@ep-test.ap-southeast-1.aws.neon.tech/db?sslmode=require", "postgresql+psycopg", False),
+        ("postgresql+psycopg://u:p@ep-test-pooler.ap-southeast-1.aws.neon.tech/db?sslmode=require", "postgresql+psycopg", True),
+    ],
+)
+def test_postgres_url_normalization_and_pooler_args(monkeypatch, raw_url, expected_driver, expects_prepare_disabled):
+    captured = {}
+
+    def fake_create_engine(url, **kwargs):
+        captured["url"] = url
+        captured["kwargs"] = kwargs
+        return object()
+
+    monkeypatch.setattr(db_module, "create_engine", fake_create_engine)
+    db_module.create_database_engine(raw_url)
+
+    assert captured["url"].drivername == expected_driver
+    assert captured["kwargs"]["pool_pre_ping"] is True
+    if expects_prepare_disabled:
+        assert captured["kwargs"]["connect_args"] == {"prepare_threshold": None}
+    else:
+        assert "connect_args" not in captured["kwargs"]
 
 
 def test_database_persists_shipment_history(app):

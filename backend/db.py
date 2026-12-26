@@ -20,11 +20,16 @@ def _hide_result_rows(record: logging.LogRecord) -> bool:
 
 def create_database_engine(database_url: str | URL) -> Engine:
     url = make_url(database_url)
+    if url.drivername in ("postgres", "postgresql"):
+        url = url.set(drivername="postgresql+psycopg")
     # DEBUG row dumps bypass hide_parameters and would expose private drafts.
     logging.getLogger("sqlalchemy.engine.Engine.dellivery").addFilter(_hide_result_rows)
     privacy = {"logging_name": "dellivery", "hide_parameters": True}
     if url.get_backend_name() != "sqlite":
-        return create_engine(url, pool_pre_ping=True, **privacy)
+        options: dict = {"pool_pre_ping": True}
+        if url.drivername == "postgresql+psycopg" and "-pooler" in (url.host or ""):
+            options["connect_args"] = {"prepare_threshold": None}
+        return create_engine(url, **options, **privacy)
 
     options = {"connect_args": {"check_same_thread": False}}
     if url.database in (None, "", ":memory:"):
