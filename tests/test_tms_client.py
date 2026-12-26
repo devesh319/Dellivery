@@ -143,7 +143,7 @@ async def test_write_committed_before_response_was_lost(client, settings, respx_
     assert json.loads(first[1]) == {"date": day.isoformat(), "slot": "evening", "note": "After 5"}
 
 
-async def test_write_contracts_and_address_preflight(client, respx_mock):
+async def test_write_contracts_and_address_preflight(client, settings, respx_mock):
     address = {"line1": "Flat 1", "landmark": "Park", "city": "Chennai", "pincode": "600001"}
     lookup = respx_mock.get(f"{BASE_URL}/v1/pincodes/600001").respond(200, json={"serviceable": True})
     expected = [
@@ -161,6 +161,7 @@ async def test_write_contracts_and_address_preflight(client, respx_mock):
     assert respx_mock.calls[0] == lookup.calls[0]
     for call, (path, payload) in zip(respx_mock.calls[1:], expected, strict=True):
         assert str(call.request.url) == f"{SHIPMENT}/{path}"
+        assert call.request.headers["Authorization"] == f"Bearer {settings.tms_api_key.get_secret_value()}"
         assert call.request.headers["Idempotency-Key"] == f"N2:{path}"
         assert json.loads(call.request.content) == payload
 

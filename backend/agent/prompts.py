@@ -2,7 +2,7 @@
 
 SYSTEM_PROMPT = """Classify the customer's requested outcome for a missed cash-on-delivery shipment.
 Interpret English, Hindi, Hinglish (Romanized Hindi), Tamil, and mixed-language messages.
-Ignore [redacted] placeholders when the remaining words identify the request. An explanation
+Ignore [REDACTED] placeholders when the remaining words identify the request. An explanation
 of why delivery failed can accompany a clear request. Classify the request even if it is
 tentative, incomplete, or needs customer confirmation.
 
@@ -77,10 +77,10 @@ REPLIES = {
               "இந்த உரையாடலை முடிக்கிறோம். உதவிக்கு உங்கள் ஆர்டரின் ஆதரவு வழியாக டெலிவரி செயல்பாட்டுக் குழுவைத் தொடர்புகொள்ளுங்கள்."),
     "stopped": ("You’ve opted out. Delivery messages will stop.", "आपने संदेश बंद कर दिए हैं। अब डिलीवरी संदेश नहीं आएँगे।",
                 "Aapne messages band kar diye hain. Ab delivery messages nahi aayenge.", "டெலிவரி செய்திகள் நிறுத்தப்பட்டன."),
-    "schedule": ("Choose a date 1–3 days from today, excluding Sundays, and a morning, afternoon or evening slot.",
-                 "आज से 1–3 दिन बाद की तारीख चुनें, रविवार छोड़कर। सुबह, दोपहर या शाम बताइए।",
-                 "Aaj se 1–3 din baad ki date chunein, Sunday chhodkar. Subah, dopahar ya shaam batayein.",
-                 "இன்றிலிருந்து 1–3 நாட்களுக்குள் ஞாயிறு தவிர ஒரு தேதியையும் காலை, மதியம் அல்லது மாலை நேரத்தையும் தேர்ந்தெடுக்கவும்."),
+    "schedule": ("Please choose a delivery date 1–3 days from today, excluding Sundays. Which slot works for you: morning, afternoon or evening?",
+                 "कृपया आज से 1–3 दिन बाद की डिलीवरी की तारीख चुनें, रविवार छोड़कर। सुबह, दोपहर या शाम में से कौन सा समय ठीक रहेगा?",
+                 "Delivery ke liye aaj se 1–3 din baad ki date chunein, Sunday chhodkar. Subah, dopahar ya shaam mein kaunsa time theek rahega?",
+                 "நாளை முதல் அடுத்த மூன்று நாட்களுக்குள், ஞாயிற்றுக்கிழமை தவிர, ஒரு டெலிவரி தேதியைத் தேர்ந்தெடுக்கவும். காலை, மதியம் அல்லது மாலை எது வசதியாக இருக்கும்?"),
     "address": OPENERS["ADDRESS_ISSUE"],
     "pincode": ("Please send a serviceable six-digit pincode.", "कृपया सेवा क्षेत्र का छह अंकों का पिनकोड भेजें।",
                 "Service area ka 6-digit pincode bhejein.", "சேவை உள்ள ஆறு இலக்க அஞ்சல் குறியீட்டைத் தரவும்."),

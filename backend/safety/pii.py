@@ -1,4 +1,4 @@
-"""Fail-closed text projection for the model and conversation transcripts."""
+"""Redact known customer values and common PII patterns from free text."""
 
 import logging
 import re
@@ -29,51 +29,61 @@ def is_opt_out(text: str) -> bool:
     return bool(_OPT_OUT.search(text))
 
 
-# Only public delivery vocabulary can cross the trust boundary. Unknown names,
-# unlabelled address fragments and arbitrary numeric identifiers all collapse.
-# Dates, address fields and pincode corrections are processed on-device.
-_VOCABULARY = set("""
-i we it this my the a to at in on is can could would like want need have ready
-please delivery deliver redeliver reattempt retry reschedule again available home
-today tomorrow day after days later morning afternoon evening night monday tuesday
-wednesday thursday friday saturday sunday next week any time between before
-one two three four not never no ordered order refuse refused cancel return parcel
-package cod cash online pay payment prepaid upi link collect change update wrong address
-flat house landmark pincode city near yes correct confirm sorry instead but only if
-discount refund free useless idiot idiots stupid wasting match cricket weather
-main mujhe mera meri ghar pe par nahi tha thi kal parso parson aaj subah dopahar
-shaam sham raat theek thik hai hain karo kar do dena bhejo fir phir chahiye nahi
-kiya mangaya order wapas paisa paise nahi cash online sakta sakti hu hoon galat
-pata ke paas sahi haan ji match kaun jeeta discount do tabhi lunga hai
-आज कल परसों सुबह दोपहर शाम रात रविवार सोमवार मंगलवार बुधवार गुरुवार शुक्रवार शनिवार
-मैं घर पर नहीं था थी फिर से डिलीवरी भेजें भेज दो चाहिए नकद क्या ऑनलाइन भुगतान कर सकता हूँ
-ऑर्डर किया मंगाया ही वापस रद्द हाँ सही है पिनकोड पता गलत छूट रिफंड मुफ्त मैच कौन जीता
-இன்று நாளை நாளைக்கு நாளைமறுநாள் மறுநாள் காலை மதியம் மாலை இரவு ஞாயிறு
-வீட்டில் இல்லை மீண்டும் அனுப்புங்கள் வேண்டும் சரி ஆம் வேண்டாம் பணம் கையில் இல்லை
-ஆன்லைனில் செலுத்த முடியுமா பணம் கட்டுகிறேன் ஆர்டர் செய்யவில்லை திருப்பி அனுப்பவும்
-முகவரி தவறு அருகில் பின்கோடு தள்ளுபடி கொடுத்தால் வாங்குகிறேன் பயனற்றவர்கள்
-தொல்லை செய்யாதீர்கள் போட்டியில் யார் வென்றது
-""".split())
+_PHONE = re.compile(
+    r"(?<![\d+])(?:\+91[ \t-]?\d{10}|\+?\d{10,}"
+    r"|(?:\+91[ \t-]?)?(?:\(\d{5}\)|\d{5})[ \t-]+\d{5}"
+    r"|(?:\+\d{1,3}[ \t-]?)?(?:\(\d{3}\)|\d{3})[ \t.-]+\d{3}[ \t.-]+\d{4})(?!\d)"
+)
+_EMAIL = re.compile(
+    r"[\w.!#$%&'*+/=?^`{|}~-]+@[\w-]+(?:\.[\w-]+)+",
+)
+_NAME = re.compile(
+    r"(?<!\w)(?:my\s+name\s+is|mera\s+naam|मेरा\s+नाम|என்\s+பெயர்)"
+    r"(?:[ \t]*[:=][ \t]*|[ \t]+)(?![ \t])"
+    r"((?:(?:Mr|Mrs|Ms|Dr)\.[ \t]+)?[^,.:!?।;\r\n\[\]]+?)"
+    r"(?=[ \t]*(?:[,.:!?।;\r\n\[\]]|$))",
+    re.IGNORECASE,
+)
+_UNIT = r"(?:[a-z]{1,3}[-/])?\d{1,5}[a-z]?(?:[-/]\d+[a-z]?)*(?![\w/-])"
+_STREET = (
+    r"(?:[\w’'-]+[ \t]+){0,5}"
+    r"(?:street|road|lane|avenue|drive|boulevard|marg|gali|apartments?|colony)\b"
+)
+_ADDRESS = re.compile(
+    rf"(?<!\w)(?:(?:flat|house|plot|door|unit|h\.?[ \t]*no\.?|मकान|फ़्लैट|வீட்டு[ \t]+எண்)"
+    rf"[ \t]*(?:number|no\.?)?[ \t]*[#:]?[ \t]*(?:[a-z] )?{_UNIT}"
+    rf"(?:(?:[ \t]*,[ \t]*|[ \t]+){_STREET})?"
+    rf"|(?<![-/])\d{{1,5}}[a-z]?[ \t]+"
+    rf"(?!(?:[ap]\.?m\.?|days?|hours?|minutes?|weeks?)\b){_STREET})",
+    re.IGNORECASE,
+)
 
 
 def mask_pii(text: str, *, private_values: tuple[str, ...] = ()) -> str:
-    """Return safe intent cues only. No raw free-text fallback is permitted."""
-    text = normalized(text)
-    for private in sorted(filter(None, private_values), key=len, reverse=True):
-        text = text.replace(normalized(private), " [redacted] ")
-    text = re.sub(r"(?:\bmy name is|\bmera naam|मेरा नाम|என் பெயர்)\s+[^,.!?।;]+",
-                  " [redacted] ", text)
-    text = re.sub(r"(?:\b(?:flat|house|plot|door)\s*(?:no\.?\s*)?[#:]?\s*"
-                  r"(?:[a-z]{1,3}[-/ ])?[0-9])[^.!?।;]*", " address [redacted] ", text)
-    text = text.replace("don't", "do not").replace("can't", "can not")
-    # Include combining marks in each token (Hindi and Tamil).
-    words = "".join(ch if unicodedata.category(ch)[0] in "LM" else " " for ch in text)
-    safe = []
-    for word in words.split():
-        token = word if word in _VOCABULARY else "[redacted]"
-        if token != "[redacted]" or not safe or safe[-1] != token:
-            safe.append(token)
-    return " ".join(safe) or "[redacted]"
+    """Replace PII spans while preserving surrounding text and formatting."""
+    spans = [match.span() for pattern in (_PHONE, _EMAIL, _ADDRESS) for match in pattern.finditer(text)]
+    spans.extend(match.span(1) for match in _NAME.finditer(text))
+    for private in private_values:
+        parts = private.split()
+        if parts:
+            value = r"\s+".join(map(re.escape, parts))
+            spans.extend(match.span() for match in re.finditer(rf"(?<!\w){value}(?!\w)", text, re.IGNORECASE))
+
+    # Match on the original text so overlapping detectors can cover the full value.
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if merged and start < merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+
+    chunks = []
+    cursor = 0
+    for start, end in merged:
+        chunks.extend((text[cursor:start], "[REDACTED]"))
+        cursor = end
+    chunks.append(text[cursor:])
+    return "".join(chunks)
 
 
 def redact_tms_request_log(record: logging.LogRecord) -> bool:

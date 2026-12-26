@@ -9,6 +9,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, SecretStr, StringCon
 from sqlalchemy import select
 
 from backend.agent.orchestrator import CONTACT_SUPPRESSED, Orchestrator, PendingTMSWrite, TMSUnavailable
+from backend.config import Settings
 from backend.db import read_session
 from backend.models import Conversation
 from backend.tms.client import TMSClient
@@ -89,10 +90,7 @@ async def get_conversation(conversation_id: int, request: Request) -> ChatTransc
     return await _transcript(request, conversation_id)
 
 
-@router.post("/conversations/{conversation_id}/messages")
-async def post_message(conversation_id: int, body: MessageRequest, request: Request) -> ChatTurn:
-    engine = request.app.state.db_engine
-    settings = request.app.state.settings
+async def conversation_tms_settings(engine, settings: Settings, conversation_id: int) -> Settings:
     async with read_session(engine) as db:
         chat = db.get(Conversation, conversation_id)
         if chat is None:
@@ -101,6 +99,13 @@ async def post_message(conversation_id: int, body: MessageRequest, request: Requ
             # Never send an eval shipment's writes under the deployment's tenant.
             key = chat.eval_tms_api_key if settings.enable_eval_hooks else ""
             settings = settings.model_copy(update={"tms_api_key": SecretStr(key)})
+    return settings
+
+
+@router.post("/conversations/{conversation_id}/messages")
+async def post_message(conversation_id: int, body: MessageRequest, request: Request) -> ChatTurn:
+    engine = request.app.state.db_engine
+    settings = await conversation_tms_settings(engine, request.app.state.settings, conversation_id)
 
     try:
         async with AsyncExitStack() as stack:

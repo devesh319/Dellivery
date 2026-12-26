@@ -1,5 +1,8 @@
 import asyncio
+import json
+from datetime import datetime, timedelta
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -12,6 +15,7 @@ from backend.agent.prompts import OPENERS, REPLIES, localized
 from backend.config import Settings
 from backend.main import create_app
 from backend.models import Conversation, Message, Shipment, TimelineEvent
+from backend.tms import client as tms
 
 BASE_URL = "https://tms.test"
 START = "/api/eval/conversations"
@@ -125,3 +129,53 @@ async def test_confirmed_address_write_completes_before_reply(settings, respx_mo
             assert db.scalars(select(TimelineEvent).filter_by(
                 conversation_id=chat_id, event_type="write:address:success")).one()
         assert (await client.post(url, json={"text": "Yes"})).json() == {"messages": []}
+
+
+def test_ops_retries_only_the_confirmed_reattempt_after_tms_500(settings, respx_mock, monkeypatch):
+    async def skip_backoff(_delay):
+        pass
+
+    monkeypatch.setattr(tms, "sleep", skip_backoff)
+    mock_feed(respx_mock)
+    day = datetime.now(ZoneInfo("Asia/Kolkata")).date() + timedelta(days=1)
+    if day.weekday() == 6:
+        day += timedelta(days=1)
+    write = respx_mock.post(f"{BASE_URL}/v1/shipments/TARGET/reattempt").mock(side_effect=[
+        httpx.Response(500, json={"error": {"code": "INTERNAL", "message": "Private upstream details"}})
+        for _ in range(4)
+    ] + [httpx.Response(204)])
+
+    with TestClient(create_app(settings)) as client:
+        key = uuid4().hex
+        created = client.post(START, json={"awb": "TARGET", "tms_api_key": key})
+        chat_id = created.json()["conversation_id"]
+        url = f"{START}/{chat_id}/messages"
+        retry_url = f"/api/ops/conversations/{chat_id}/retry-write"
+        assert client.post(url, json={"text": f"{day} evening"}).status_code == 200
+        assert client.post(retry_url).status_code == 204
+        assert not write.called
+
+        failed = client.post(url, json={"text": "yes"})
+        assert failed.status_code == 502
+        assert failed.json() == {"detail": "TMS write pending retry"}
+        assert write.call_count == 4
+        history = client.get("/api/ops/shipments/TARGET").json()
+        assert history["latest_conversation"]["status"] == "writing"
+        event = history["timeline_events"][-1]
+        assert (event["event_type"], event["tms_http_status"]) == ("write:reattempt:failed", 500)
+        assert "Private upstream details" not in json.dumps(history)
+
+        assert client.post(retry_url).status_code == 204
+        assert client.post(retry_url).status_code == 204
+        history = client.get("/api/ops/shipments/TARGET").json()
+        assert history["latest_conversation"]["status"] == "resolved"
+        assert history["messages"][-1]["text"] == localized(REPLIES["done"], "hi")
+        assert [event["event_type"] for event in history["timeline_events"][-3:]] == [
+            "write:reattempt:success", "state:writing->resolved", "reply:done",
+        ]
+
+    assert write.call_count == 5
+    for call in write.calls:
+        assert call.request.headers["Authorization"] == f"Bearer {key}"
+        assert call.request.headers["Idempotency-Key"] == "N1:reattempt"
+        assert json.loads(call.request.content) == {"date": day.isoformat(), "slot": "evening", "note": ""}

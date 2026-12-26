@@ -25,6 +25,7 @@ from backend.agent.state_machine import YES, answer, local_schedule
 from backend.config import Settings
 from backend.db import create_database_engine, initialize_database
 from backend.models import Conversation, Shipment, TimelineEvent
+from backend.safety.pii import normalized
 
 # The dataset's relative dates assume both tomorrow and the day after are eligible.
 TODAY = date(2026, 12, 24)  # Thursday in IST
@@ -40,12 +41,13 @@ class OfflineExtractor:
     """Classify redacted intent cues locally so the replay sends no customer text out."""
 
     async def extract(self, text: str, language: str, today: date, pending: str | None) -> ExtractionResult:
-        schedule = local_schedule(text, today)
-        if re.search(r"\b(?:upi|payment link|prepaid|pay online|online pay)\b|ऑनलाइन भुगतान|ஆன்லைனில்", text):
+        cues = normalized(text)
+        schedule = local_schedule(cues, today)
+        if re.search(r"\b(?:upi|payment link|prepaid|pay online|online pay)\b|ऑनलाइन भुगतान|ஆன்லைனில்", cues):
             intent = "prepaid"
-        elif re.search(r"\b(?:cancel|return|wapas|never ordered)\b|रद्द|वापस|திருப்பி|ஆர்டர் செய்யவில்லை", text):
+        elif re.search(r"\b(?:cancel|return|wapas|never ordered)\b|रद्द|वापस|திருப்பி|ஆர்டர் செய்யவில்லை", cues):
             intent = "rto"
-        elif {"date", "slot"} <= schedule.keys() or re.search(r"\b(?:reattempt|reschedule|redeliver)\b", text):
+        elif {"date", "slot"} <= schedule.keys() or re.search(r"\b(?:reattempt|reschedule|redeliver)\b", cues):
             intent = "reattempt"
         else:
             intent = "clarify"

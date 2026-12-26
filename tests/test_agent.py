@@ -111,11 +111,38 @@ async def test_brand_policy_blocks_model_and_local_actions(service, respx_mock, 
     service.tms.opt_out.assert_awaited_once_with("A1", "N1")
 
 
-@pytest.mark.parametrize("phone", ["9876543210", "+91 (98765) 43210", "९८७६५४३२१०"])
-def test_pii_mask(phone):
-    projected = mask_pii(f"Call Priya Raman {phone}, 15 Rose Lane, pay online")
-    assert "pay online" in projected
-    assert all(piece not in projected for piece in (phone, "priya", "raman", "rose", "lane", "15"))
+@pytest.mark.parametrize("phone", ["9876543210", "+91-9876543210", "+91 (98765) 43210",
+                                  "९८७६५४३२१०", "123456789012", "+1 (415) 555-2671"])
+def test_pii_masks_phone_numbers(phone):
+    assert mask_pii(f"Call {phone}, please.") == "Call [REDACTED], please."
+
+
+@pytest.mark.parametrize("intro", ["My name is", "Mera naam", "मेरा नाम", "என் பெயர்"])
+def test_pii_masks_introduced_names(intro):
+    projected = mask_pii(f"{intro} Priya Raman, pay online?", private_values=("Priya",))
+    assert projected == f"{intro} [REDACTED], pay online?"
+    assert mask_pii(projected) == projected
+
+
+@pytest.mark.parametrize("address", ["Flat no. 12, MG Road", "House 14", "Plot #7A",
+                                    "Door No. A-23/2", "38 Rose Lane"])
+def test_pii_masks_addresses(address):
+    assert mask_pii(f"It's at {address}. Come at 5 pm!") == "It's at [REDACTED]. Come at 5 pm!"
+
+
+def test_pii_masks_private_values_and_email():
+    message = "Ask PRIYA  RAMAN at Green Park or email priya+delivery@example.com. Call 234-567."
+    assert mask_pii(message, private_values=("Priya Raman", "Green Park", "234-567")) == (
+        "Ask [REDACTED] at [REDACTED] or email [REDACTED]. Call [REDACTED]."
+    )
+
+
+@pytest.mark.parametrize("message", ["Kal shaam ko bhej dena",
+                                     "  I can't do 5 pm. Try in 1-3 days, please!\n",
+                                     "I'll be on the road in 1-3 days. At 5 pm the road is busy.",
+                                     "Can we try 2026-12-26 at 5 pm?"])
+def test_pii_preserves_conversational_text(message):
+    assert mask_pii(message) == message
 
 
 @pytest.mark.anyio
@@ -196,6 +223,21 @@ async def test_invalid_schedule_and_confirmation_gate(service, invalid):
     await service.receive(cid, "haan sahi hai")
     service.tms.reattempt.assert_awaited_once_with("A1", "N1", date=date(2026, 12, 25),
                                                   slot="evening", note="")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("language", "sunday", "guidance"), [
+    ("en", "Sunday morning", "excluding Sundays"),
+    ("hinglish", "Ravivar subah", "Sunday chhodkar"),
+    ("hi", "रविवार सुबह", "रविवार छोड़कर"),
+    ("ta", "ஞாயிறு காலை", "ஞாயிற்றுக்கிழமை தவிர"),
+])
+async def test_schedule_validation_is_localized(service, language, sunday, guidance):
+    cid, _ = await service.start(1, "N1", language)
+    reply, = await service.receive(cid, sunday)
+    assert guidance in reply
+    assert await service.receive(cid, "2026-12-28 morning") == [reply]
+    service.tms.reattempt.assert_not_awaited()
 
 
 @pytest.mark.anyio
@@ -347,6 +389,7 @@ async def test_stale_confirmation_revalidates_date(service):
 @pytest.mark.anyio
 @pytest.mark.parametrize(("language", "customer_text", "intent", "action"), [
     ("en", "Could the courier visit later?", "reattempt", "reattempt"),
+    ("hinglish", "Kal shaam ko bhej dena", "reattempt", "reattempt"),
     ("hi", "क्या मैं ऑनलाइन भुगतान कर सकता हूँ?", "prepaid", "prepaid"),
     ("hinglish", "Parcel sender ko wapas karo", "rto", "rto"),
     ("ta", "வேறு இடத்தில் தர வேண்டும்", "address_update", "address"),
@@ -364,6 +407,9 @@ async def test_structured_intents_reach_the_correct_confirmation_path(
     context = json.loads(payload["messages"][1]["content"])
     schema = payload["response_format"]["json_schema"]["schema"]
     assert context["language"] == language
+    assert context["text"] == customer_text
+    with Session(service.engine) as db:
+        assert db.scalar(select(Message.text).filter_by(conversation_id=cid, role="customer")) == customer_text
     assert intent in schema["properties"]["intent"]["enum"]
     assert set(schema["required"]) == {"intent", "date", "slot"}
     assert schema["additionalProperties"] is False

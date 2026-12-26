@@ -66,7 +66,7 @@ def initialize_database(engine: Engine) -> None:
             Conversation.__table__: ("ndr_id", "draft", "city", "reminder_sent", "input_tokens",
                                      "output_tokens", "estimated_cost_inr", "eval_tms_api_key",
                                      "human_takeover"),
-            TimelineEvent.__table__: ("conversation_id", "human_takeover"),
+            TimelineEvent.__table__: ("conversation_id", "human_takeover", "tms_http_status"),
         }
         for table, columns in additions.items():
             existing = {col["name"] for col in inspect(connection).get_columns(table.name)}

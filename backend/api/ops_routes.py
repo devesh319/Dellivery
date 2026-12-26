@@ -5,10 +5,13 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, select
 
-from backend.agent.orchestrator import Orchestrator
-from backend.api.chat_routes import ChatMessage, ConversationState, MessageRequest, PrivateRoute, Timestamp
+from backend.agent.orchestrator import Orchestrator, PendingTMSWrite
+from backend.api.chat_routes import (
+    ChatMessage, ConversationState, MessageRequest, PrivateRoute, Timestamp, conversation_tms_settings,
+)
 from backend.db import read_session
 from backend.models import Conversation, Message, Shipment, TimelineEvent
+from backend.tms.client import TMSClient
 
 router = APIRouter(prefix="/api/ops", route_class=PrivateRoute)
 
@@ -31,6 +34,7 @@ class EventView(BaseModel):
     event_type: str
     created_at: Timestamp
     human_takeover: bool | None
+    tms_http_status: int | None
 
 
 class ShipmentDetail(ShipmentSummary):
@@ -145,3 +149,18 @@ async def reply(conversation_id: int, body: MessageRequest, request: Request) ->
     except PermissionError as exc:
         raise HTTPException(409, str(exc)) from None
     return ChatMessage.model_validate(message)
+
+
+@router.post("/conversations/{conversation_id}/retry-write", status_code=204)
+async def retry_write(conversation_id: int, request: Request) -> None:
+    engine = request.app.state.db_engine
+    settings = await conversation_tms_settings(engine, request.app.state.settings, conversation_id)
+    if not settings.tms_base_url or not settings.tms_api_key.get_secret_value():
+        raise HTTPException(503, "TMS connection unavailable")
+    try:
+        async with TMSClient(settings) as tms:
+            await Orchestrator(engine, tms, settings=settings).retry_pending_write(conversation_id)
+    except LookupError:
+        raise HTTPException(404, "Conversation not found") from None
+    except PendingTMSWrite:
+        raise HTTPException(502, "TMS write pending retry") from None

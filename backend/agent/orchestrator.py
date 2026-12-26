@@ -29,8 +29,9 @@ class TMSUnavailable(RuntimeError):
     """The chat has no configured TMS connection."""
 
 
-def _event(db: Session, chat: Conversation, kind: str) -> None:
-    db.add(TimelineEvent(shipment_id=chat.shipment_id, conversation_id=chat.id, event_type=kind))
+def _event(db: Session, chat: Conversation, kind: str, *, tms_http_status: int | None = None) -> None:
+    db.add(TimelineEvent(shipment_id=chat.shipment_id, conversation_id=chat.id,
+                         event_type=kind, tms_http_status=tms_http_status))
 
 
 def _transition(db: Session, chat: Conversation, status: str) -> None:
@@ -214,8 +215,7 @@ class Orchestrator:
                     return result
             # Persist authorized payload before sending. An uncertain write must
             # retry the same NDR/action and payload, even after process restart.
-            pending_id = chat.id
-        return await self._finish_write(shipment_id, pending_id)
+        return await self.retry_pending_write(chat_id)
 
     async def _turn(self, db: Session, chat: Conversation, text: str) -> list[str] | None:
         draft = dict(chat.draft or {})
@@ -226,7 +226,7 @@ class Orchestrator:
         addr = rules.address_fields(text, draft.get("missing"))
         address_turn = rules.address_clue(text) or (previous == "address" and bool(addr) and not schedule)
         private = tuple(draft.get(field, "") for field in ("line1", "landmark", "city"))
-        safe_text = "address [redacted]" if address_turn else mask_pii(
+        safe_text = "address [REDACTED]" if address_turn and addr else mask_pii(
             text, private_values=(*private, chat.city or ""))
         db.add(Message(conversation_id=chat.id, role="customer", text=safe_text))
 
@@ -338,12 +338,14 @@ class Orchestrator:
             return _reply(db, chat, missing)
         return _reply(db, chat, f"confirm_{action}", rules.summary(draft, chat.language))
 
-    async def _finish_write(self, shipment_id: int, chat_id: int) -> list[str]:
-        async with write_transaction(self.engine, shipment_id=shipment_id) as db:
+    async def retry_pending_write(self, chat_id: int) -> list[str]:
+        async with write_transaction(self.engine, chat_id=chat_id) as db:
             chat = db.get(Conversation, chat_id)
+            if chat is None:
+                raise LookupError("Unknown conversation")
             if chat.status not in ("writing", "stopping"):
                 return []
-            if chat.status == "writing" and (chat.human_takeover or _suppression(db, shipment_id)):
+            if chat.status == "writing" and (chat.human_takeover or _suppression(db, chat.shipment_id)):
                 return []
             draft = chat.draft
             action = draft["action"]
@@ -365,7 +367,8 @@ class Orchestrator:
                 else:
                     raise RuntimeError("Unknown pending action")
             except (httpx.HTTPError, ValueError, TMSUnavailable) as exc:
-                _event(db, chat, f"write:{action}:failed")
+                status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+                _event(db, chat, f"write:{action}:failed", tms_http_status=status)
                 if isinstance(exc, ValueError) and action in ("address", "reattempt"):
                     missing = "pincode" if action == "address" else "schedule"
                     chat.draft = {**draft, "missing": missing}

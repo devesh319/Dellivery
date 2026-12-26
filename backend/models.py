@@ -68,6 +68,7 @@ class TimelineEvent(Base):
     conversation_id: Mapped[int | None] = mapped_column(ForeignKey("conversations.id"))
     event_type: Mapped[str] = mapped_column(String(64))
     human_takeover: Mapped[bool | None] = mapped_column(Boolean)
+    tms_http_status: Mapped[int | None]
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     shipment: Mapped[Shipment] = relationship(back_populates="timeline_events")

@@ -8,6 +8,7 @@ const time = new Intl.DateTimeFormat('en-IN', { timeStyle: 'short', timeZone: 'A
 const dateTime = new Intl.DateTimeFormat('en-IN', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Kolkata' })
 const languages = { en: 'English', hi: 'Hindi', hinglish: 'Hinglish', ta: 'Tamil' }
 const closedStatuses = ['resolved', 'abuse_closed', 'stopping', 'opted_out']
+const pendingWriteDetail = 'TMS write pending retry'
 
 async function api(path, { body, signal } = {}) {
   const response = await fetch(path, {
@@ -18,6 +19,7 @@ async function api(path, { body, signal } = {}) {
       body: JSON.stringify(body),
     }),
   })
+  if (response.status === 204) return null
   const result = await response.json()
   if (!response.ok) throw new Error(result.detail || 'Request failed')
   return result
@@ -59,6 +61,7 @@ function label(value) {
 function ownership(chat) {
   if (!chat) return 'No conversation'
   if (closedStatuses.includes(chat.status)) return label(chat.status)
+  if (chat.status === 'writing') return 'Awaiting TMS'
   if (chat.human_takeover) return 'Human takeover'
   return chat.status === 'ops' ? 'Awaiting Ops' : 'AI handling'
 }
@@ -117,7 +120,7 @@ const kpis = [
   ['cost_per_rescued_inr', 'Cost per rescue', inr],
 ]
 
-const filterFields = [['status', 'Status'], ['brand', 'Brand'], ['reason_code', 'Reason'], ['language', 'Language']]
+const filterFields = [['status', 'NDR status'], ['brand', 'Brand'], ['reason_code', 'Reason'], ['language', 'Language']]
 const filterValue = (row, field) => field === 'language' ? row.latest_conversation?.language : row[field]
 const filterLabel = (field, value) => field === 'brand' ? value : field === 'language' ? languages[value] ?? value : label(value)
 
@@ -125,7 +128,9 @@ function timelineLabel(event) {
   if (event.event_type === 'HUMAN_TAKEOVER') return event.human_takeover ? 'Ops took over' : 'Handed back to AI'
   if (event.event_type === 'HUMAN_REPLY') return 'Ops sent a reply'
   if (event.event_type === 'CUSTOMER_MESSAGE') return 'Customer sent a message'
-  return event.event_type.split(':').map(part => label(part.replace('->', ' → '))).join(' · ')
+  const parts = event.event_type.split(':').map(part => label(part.replace('->', ' → ')))
+  if (event.tms_http_status) parts.push(`HTTP ${event.tms_http_status}`)
+  return parts.join(' · ')
 }
 
 function ShipmentDetail({ awb, onClose, refreshList }) {
@@ -144,7 +149,7 @@ function ShipmentDetail({ awb, onClose, refreshList }) {
       await api(`/api/ops/conversations/${chat.id}/${action}`, { body })
       return true
     } catch (error) {
-      setActionError(error.message)
+      setActionError(error.message === pendingWriteDetail ? 'TMS still hasn’t accepted the request.' : error.message)
       return false
     } finally {
       detail.refresh()
@@ -168,6 +173,10 @@ function ShipmentDetail({ awb, onClose, refreshList }) {
         {chat && <div className="detail-actions">
           <span className={`pill ${chat.human_takeover ? 'human' : ''}`}>{ownership(chat)}</span>
           <a href={`/chat/${chat.id}`} target="_blank" rel="noreferrer">Open customer chat ↗</a>
+          {chat.status === 'writing' && !chat.human_takeover && !closed &&
+            <button className="primary" disabled={!!pending} onClick={() => perform('retry-write', {})}>
+              {pending === 'retry-write' ? 'Retrying…' : 'Retry TMS write'}
+            </button>}
           {!closed && <button className="primary takeover" disabled={!!pending}
             onClick={() => perform('takeover', { human_takeover: !chat.human_takeover })}>
             {chat.human_takeover ? 'Hand Back to AI' : 'Take Over'}
@@ -252,7 +261,7 @@ function OpsConsole() {
             <div className="table-scroll">
               <table>
                 <thead><tr>
-                  <th>AWB / Brand</th><th>Reason</th><th>Status</th><th>Language</th><th>Conversation</th>
+                  <th>AWB / Brand</th><th>Reason</th><th>NDR status</th><th>Language</th><th>Conversation</th>
                 </tr></thead>
                 <tbody>
                   {visible.map(row => (
@@ -303,6 +312,7 @@ function CustomerChat({ conversationId }) {
       }
       return true
     } catch (error) {
+      if (error.message === pendingWriteDetail) return true
       setSendError(error.message)
       return false
     } finally {
@@ -321,6 +331,8 @@ function CustomerChat({ conversationId }) {
       {(sendError || chat.error) && <p className="error" role="alert">{sendError || chat.error}</p>}
       {data ? <>
         <MessageList messages={data.messages} simulator previews={previews} />
+        {data.conversation.status === 'writing' &&
+          <p className="chat-closed" role="status">We received your confirmation. Your delivery change is pending.</p>}
         {data.messaging_closed || closedStatuses.includes(data.conversation.status)
           ? <p className="chat-closed">This conversation is closed.</p>
           : <Composer onSend={send} busy={busy} placeholder="Type a message" button="Send" />}
