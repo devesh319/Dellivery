@@ -54,6 +54,14 @@ def _message(chat: Conversation, role: str, safe: str, original: str, owner: str
     return message
 
 
+def _mask(chat: Conversation, text: str) -> str:
+    draft = chat.draft or {}
+    return mask_pii(text, private_values=(
+        *(chat.private_values or ()), chat.city or "",
+        *(draft.get(field, "") for field in ("line1", "landmark", "city", "pincode")),
+    ))
+
+
 def _reply(db: Session, chat: Conversation, key: str, details: str = "", *, owner: str | None = None) -> list[str]:
     brand = brand_policy(chat.shipment.brand)
     variants = REPLIES[key]
@@ -136,14 +144,22 @@ class Orchestrator:
             shipment = db.get(Shipment, shipment_id)
             preferred_language = event.customer.preferred_language if event.customer else None
             address_city = event.address.city if event.address else None
+            known_values = (
+                event.customer.name if event.customer else None,
+                event.address.line1 if event.address else None,
+                event.address.pincode if event.address else None,
+            )
             return self._start(db, shipment, event.ndr_id, event.language or preferred_language or "en",
                                event.city or address_city,
                                eval_key=eval_key, attempted_at=event.attempted_at,
-                               automatic=automatic)
+                               automatic=automatic,
+                               private_values=[str(value).strip() for value in known_values
+                                               if value is not None and str(value).strip()])
 
     def _start(self, db: Session, shipment: Shipment, ndr_id: str, language: str,
                city: str | None, *, eval_key: str | None = None,
-               attempted_at: datetime | None = None, automatic: bool = False) -> tuple[int, list[str]]:
+               attempted_at: datetime | None = None, automatic: bool = False,
+               private_values: list[str] | None = None) -> tuple[int, list[str]]:
         if attempted_at is not None:
             attempted_at = (attempted_at.replace(tzinfo=UTC) if attempted_at.tzinfo is None
                             else attempted_at.astimezone(UTC))
@@ -152,6 +168,8 @@ class Orchestrator:
         if existing:
             if existing.ndr_id == ndr_id and attempted_at is not None and existing.attempted_at is None:
                 existing.attempted_at = attempted_at
+            if existing.ndr_id == ndr_id and private_values and not existing.private_values:
+                existing.private_values = private_values
             if eval_key is not None and existing.eval_tms_api_key is None:
                 existing.eval_tms_api_key = eval_key
                 if existing.automatic_outreach and existing.status == "open":
@@ -171,7 +189,7 @@ class Orchestrator:
                   if automatic else None)
         chat = Conversation(shipment_id=shipment.id, ndr_id=ndr_id, language=language, city=city,
                             eval_tms_api_key=eval_key, attempted_at=attempted_at,
-                            automatic_outreach=automatic, reminder_due_at=due_at)
+                            automatic_outreach=automatic, reminder_due_at=due_at, private_values=private_values)
         db.add(chat)
         db.flush()
         opener = localized(variants, language)
@@ -243,7 +261,7 @@ class Orchestrator:
             if (not chat.human_takeover or chat.status in {"resolved", "abuse_closed"}
                     or _suppression(db, chat.shipment_id)):
                 raise PermissionError("An active human takeover is required")
-            message = Message(conversation_id=chat.id, role="ops", text=text)
+            message = Message(conversation_id=chat.id, role="ops", text=_mask(chat, text))
             db.add(message)
             _event(db, chat, "HUMAN_REPLY")
             db.flush()
@@ -259,18 +277,18 @@ class Orchestrator:
             stopped = _suppression(db, shipment_id)
             if stopped:
                 if stopped.status == "opted_out":
-                    db.add(_message(chat, "customer", mask_pii(text), text, self.transcript_owner))
+                    db.add(_message(chat, "customer", _mask(chat, text), text, self.transcript_owner))
                     _event(db, chat, "CUSTOMER_MESSAGE")
                     return []
                 if stopped.status != "stopping" or stopped.id != chat_id:
                     return []
             elif is_opt_out(text):
-                db.add(_message(chat, "customer", mask_pii(text), text, self.transcript_owner))
+                db.add(_message(chat, "customer", _mask(chat, text), text, self.transcript_owner))
                 _update_language(chat, rules.local_language(text))
                 chat.draft = {"action": "opt_out"}
                 _transition(db, chat, "stopping")
             elif chat.human_takeover or (capture_handoff and chat.status == "ops"):
-                safe_text = mask_pii(text, private_values=(chat.city or "",))
+                safe_text = _mask(chat, text)
                 db.add(_message(chat, "customer", safe_text, text, self.transcript_owner))
                 _event(db, chat, "CUSTOMER_MESSAGE")
                 return []
@@ -298,9 +316,7 @@ class Orchestrator:
             (rules.address_clue(text) and (not schedule or bool(rules.address_fields(text, None))))
             or (previous == "address" and bool(addr) and not schedule)
         )
-        private = tuple(draft.get(field, "") for field in ("line1", "landmark", "city"))
-        safe_text = "address [REDACTED]" if address_turn and addr else mask_pii(
-            text, private_values=(*private, chat.city or ""))
+        safe_text = "address [REDACTED]" if address_turn and addr else _mask(chat, text)
         db.add(_message(chat, "customer", safe_text, text, self.transcript_owner))
 
         edge = rules.edge_intent(text)

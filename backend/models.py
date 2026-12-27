@@ -37,6 +37,8 @@ class Conversation(Base):
     attempted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     automatic_outreach: Mapped[bool] = mapped_column(Boolean, server_default=false())
     reminder_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Known sandbox values for local transcript and model-input redaction.
+    private_values: Mapped[list[str] | None] = mapped_column(JSON)
     # The sandbox credential belongs to this eval conversation and is never returned.
     eval_tms_api_key: Mapped[str | None] = mapped_column(Text)
     # Operational draft for the confirmed TMS payload. Never include in logs or prompts.

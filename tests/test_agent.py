@@ -18,7 +18,7 @@ from backend.config import Settings
 from backend.db import create_database_engine, initialize_database
 from backend.models import Conversation, Message, Shipment, TimelineEvent
 from backend.safety.pii import is_opt_out, mask_pii
-from backend.tms.client import TMSClient
+from backend.tms.client import NDREvent, TMSClient
 
 
 @pytest.fixture
@@ -114,6 +114,7 @@ async def test_brand_policy_blocks_model_and_local_actions(service, respx_mock, 
 
 
 @pytest.mark.parametrize("phone", ["9876543210", "+91-9876543210", "+91 (98765) 43210",
+                                  "9876 543 210", "९८७६ ५४३ २१०", "௯௮௭௬ ௫௪௩ ௨௧௦",
                                   "९८७६५४३२१०", "123456789012", "+1 (415) 555-2671"])
 def test_pii_masks_phone_numbers(phone):
     assert mask_pii(f"Call {phone}, please.") == "Call [REDACTED], please."
@@ -137,6 +138,49 @@ def test_pii_masks_private_values_and_email():
     assert mask_pii(message, private_values=("Priya Raman", "Green Park", "234-567")) == (
         "Ask [REDACTED] at [REDACTED] or email [REDACTED]. Call [REDACTED]."
     )
+
+
+@pytest.mark.parametrize("message,private", [
+    ("Please text Dev Example about the parcel", "Dev Example"),
+    ("Pata: Gulmohar Enclave; kal bhejo", "Gulmohar Enclave"),
+    ("पता: 42 नेहरू मार्ग; कल भेजें", "42 नेहरू मार्ग"),
+    ("முகவரி: 12 காந்தி தெரு; நாளை அனுப்புங்கள்", "12 காந்தி தெரு"),
+])
+def test_masks_unstructured_contact_details(message, private):
+    masked = mask_pii(message)
+    assert private not in masked
+    assert "[REDACTED]" in masked
+    assert mask_pii(masked) == masked
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("lang,name,address,phone,intent", [
+    ("en", "Dev Example", "Lotus Residency", "9876 543 210", "Can I pay online?"),
+    ("hinglish", "dev udaharan", "Gulmohar Enclave", "9876-543-210", "Online payment ho sakta hai?"),
+    ("hi", "देव उदाहरण", "कमल निवास", "९८७६ ५४३ २१०", "क्या ऑनलाइन भुगतान कर सकता हूँ?"),
+    ("ta", "தேவ் உதாரணம்", "தாமரை இல்லம்", "௯௮௭௬ ௫௪௩ ௨௧௦", "ஆன்லைனில் செலுத்தலாமா?"),
+])
+async def test_model_wire_payload_masks_known_free_text_pii(service, respx_mock, caplog,
+                                                     lang, name, address, phone, intent):
+    caplog.set_level(logging.DEBUG)
+    caplog.set_level(logging.INFO, logger="sqlalchemy.engine")
+    route = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        json=model_reply("prepaid", language=lang))
+    event = NDREvent.model_validate({
+        "awb": "A1", "ndr_id": "N1", "reason_code": "COD_NOT_READY",
+        "customer": {"name": name, "preferred_language": lang}, "address": {"line1": address},
+    })
+    cid, _ = await service.start_eval(event, "test-tenant")
+    assert await service.receive(cid, f"{name}, {address}. {phone}. {intent}") == [
+        localized(REPLIES["confirm_prepaid"], lang)
+    ]
+    payload = json.loads(route.calls.last.request.content)
+    context = json.loads(payload["messages"][1]["content"])
+    assert context["text"] == f"[REDACTED], [REDACTED]. [REDACTED]. {intent}"
+    with Session(service.engine) as db:
+        transcript = db.scalars(select(Message.text).where(Message.role == "customer")).one()
+    for sink in (json.dumps(payload, ensure_ascii=False), transcript, caplog.text):
+        assert all(value not in sink for value in (name, address, phone))
 
 
 @pytest.mark.parametrize("message", ["Kal shaam ko bhej dena",
@@ -193,6 +237,88 @@ async def test_stop_is_immediate_and_durable(service, stop):
         assert await restarted.no_reply(chat_id) == []
     assert await restarted.start(1, "N3", "en") == (cid, [])
     assert service.tms.opt_out.await_count == 1
+    service.tms.reattempt.assert_not_called()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("language,phrase", [
+    ("en", "Please stop reaching out to me"),
+    ("en", "No more delivery notifications"),
+    ("hinglish", "Mujhe delivery updates band kar do"),
+    ("hi", "कृपया मुझसे संपर्क न करें"),
+    ("ta", "தயவுசெய்து என்னைத் தொடர்பு கொள்ள வேண்டாம்"),
+])
+async def test_explicit_opt_out_paraphrase_suppresses_all_followups(service, language, phrase):
+    cid, _ = await service.start(1, "N1", language)
+    await service.set_takeover(cid, True)
+    assert await service.receive(cid, phrase) == [localized(REPLIES["stopped"], language)]
+    assert await service.receive(cid, "Yes") == []
+    assert await service.receive(cid, phrase) == []
+    assert await service.no_reply(cid) == []
+    with pytest.raises(PermissionError):
+        await service.manual_reply(cid, "Hello again")
+    service.tms.opt_out.assert_awaited_once_with("A1", "N1")
+    assert events(service, cid).count("reply:stopped") == 1
+
+
+@pytest.mark.parametrize("phrase", [
+    "Don't stop reaching out", "Stop wasting my time", "Don't opt out", "Don't stop texting me",
+])
+def test_opt_out_requires_withdrawal_of_contact(phrase):
+    assert not is_opt_out(phrase)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("language,message,day,slot_label,assent", [
+    ("en", "Please come tomorrow evening, not morning", "2026-12-25", "evening", "Yes"),
+    ("en", "Tomorrow morning doesn't work, evening is fine", "2026-12-25", "evening", "Yes"),
+    ("en", "Move the day after tomorrow morning to tomorrow evening", "2026-12-25", "evening", "Yes"),
+    ("en", "Tomorrow morning, actually evening please", "2026-12-25", "evening", "Yes"),
+    ("hinglish", "Kal shaam ko bhejo, subah nahi", "2026-12-25", "shaam", "Haan"),
+    ("hi", "कल सुबह नहीं, शाम को भेजें", "2026-12-25", "शाम", "हाँ"),
+    ("ta", "நாளை காலையில் வேண்டாம், மாலையில் அனுப்புங்கள்", "2026-12-25", "மாலை", "ஆம்"),
+])
+async def test_corrected_slot_is_proposed_then_written(service, respx_mock, language, message,
+                                                    day, slot_label, assent):
+    respx_mock.post("https://api.openai.com/v1/chat/completions").respond(json=model_reply(
+        "reattempt", language=language, day=day, slot="morning"))
+    cid, _ = await service.start(1, "N1", language)
+    assert await service.receive(cid, "tomorrow morning")
+    assert await service.receive(cid, message) == [
+        localized(REPLIES["confirm_reattempt"], language).format(details=f"{day} ({slot_label})")
+    ]
+    service.tms.reattempt.assert_not_called()
+    assert await service.receive(cid, assent)
+    service.tms.reattempt.assert_awaited_once_with("A1", "N1", date=date.fromisoformat(day),
+                                                 slot="evening", note="")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("correction,day", [
+    ("kal shaam nhi, parso subah", date(2026, 12, 29)),
+    ("parso shaam nahi, kal subah", date(2026, 12, 28)),
+])
+async def test_hinglish_slot_correction_and_haan_chalega_from_hindi_chat(service, correction, day):
+    service.today = lambda: date(2026, 12, 27)
+    cid, _ = await service.start(1, "N1", "hi")
+    assert await service.receive(cid, correction) == [
+        localized(REPLIES["confirm_reattempt"], "hinglish").format(details=f"{day} (subah)")
+    ]
+    service.tms.reattempt.assert_not_called()
+    assert await service.receive(cid, "haan chalega") == [localized(REPLIES["done"], "hinglish")]
+    service.tms.reattempt.assert_awaited_once_with("A1", "N1", date=day, slot="morning", note="")
+    assert await service.receive(cid, "haan chalega") == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("message", ["Not morning", "Tomorrow morning or evening"])
+async def test_rejected_or_ambiguous_slot_cannot_reuse_old_proposal(service, respx_mock, message):
+    respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        json=model_reply("reattempt", language="en", day="2026-12-25", slot="morning"))
+    cid, _ = await service.start(1, "N1", "en")
+    await service.receive(cid, "tomorrow morning")
+    assert await service.receive(cid, message) == [localized(REPLIES["schedule"], "en")]
+    await service.receive(cid, "Yes")
     service.tms.reattempt.assert_not_called()
 
 
@@ -561,7 +687,6 @@ async def test_eval_opt_out_preserves_customer_turn_once(service):
 @pytest.mark.anyio
 async def test_regex_edge_cases_do_not_hijack_schedule_or_policy(service, respx_mock):
     from backend.agent import state_machine as rules
-    from backend.tms.client import NDREvent
 
     assert not rules.address_clue("Address is fine, deliver tomorrow evening")
     assert not rules.address_clue("Don't change address, just cancel it")

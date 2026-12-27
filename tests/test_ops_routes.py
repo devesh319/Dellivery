@@ -78,6 +78,23 @@ def test_takeover_manual_reply_and_handback(client, monkeypatch):
     assert [msg["role"] for msg in detail["messages"]] == ["customer", "ops", "customer", "agent"]
 
 
+def test_manual_reply_masks_pii_in_shared_transcripts(client):
+    with Session(client.app.state.db_engine) as db:
+        chat = add_chat(db, "MASKED-OPS", human_takeover=True)
+        chat.private_values = ["Dev Example", "Lotus Residency"]
+        cid = chat.id
+        db.commit()
+
+    reply = client.post(f"{OPS}/conversations/{cid}/reply", json={
+        "text": "Dev Example, call 9876 543 210 about Lotus Residency.",
+    })
+    assert reply.status_code == 201
+    safe = "[REDACTED], call [REDACTED] about [REDACTED]."
+    assert reply.json()["text"] == safe
+    assert client.get(f"{OPS}/shipments/MASKED-OPS").json()["messages"][-1]["text"] == safe
+    assert client.get(f"{CHAT}/{cid}").json()["messages"][-1]["text"] == safe
+
+
 @respx.mock
 def test_stop_still_applies_during_takeover(client):
     with Session(client.app.state.db_engine) as db:

@@ -11,6 +11,28 @@ SLOTS = {
     "afternoon": ("afternoon", "दोपहर", "dopahar", "மதியம்"),
     "evening": ("evening", "शाम", "shaam", "மாலை"),
 }
+_SLOT_WORDS = {
+    word: slot for slot, variants in SLOTS.items() for word in variants
+} | dict.fromkeys(("night", "raat", "रात", "இரவு"), "invalid")
+_SLOT_MENTION = re.compile(
+    r"(?<!\w)(?P<slot>" + "|".join(_SLOT_WORDS) + r")(?:யில்|க்கு|யில|ல|வில்)?(?!\w)"
+)
+_REJECTS_NEXT_SLOT = re.compile(
+    r"(?<!\w)(?:not(?:\s+in(?:\s+the)?)?|no|instead of|rather than|except)\s+$"
+)
+_REJECTS_PREVIOUS_SLOT = re.compile(
+    r"^\s*(?:(?:में|को|ko|mein|ல|வில்)\s+)?"
+    r"(?:(?:doesn['’]t|won['’]t|does not|will not)\s+work|"
+    r"नहीं|नही|मत|की जगह|nahi[n]?|nhi|mat|ki jagah|வேண்டாம்|வேணாம்|இல்லை|பதிலாக)(?!\w)"
+)
+_SCHEDULE_CORRECTION = re.compile(
+    r"(?<!\w)(?:actually|बल्कि|उसकी जगह|uski jagah|"
+    r"iske badle|அதற்குப் பதிலாக|அதற்கு பதிலாக)(?!\w)"
+    r"|(?<!\w)(?:nahi[n]?|nhi|नहीं|नही|வேண்டாம்|வேணாம்)\s*[,;]\s*"
+)
+_MOVE_SCHEDULE = re.compile(
+    r"\b(?:move|change|shift|switch|reschedule)\b.+?\s+to\s+(?=\w)"
+)
 WEEKDAYS = (
     ("monday", "सोमवार", "somvar", "திங்கள்"),
     ("tuesday", "मंगलवार", "mangalvar", "செவ்வாய்"),
@@ -23,7 +45,8 @@ WEEKDAYS = (
 TERMINAL = {"resolved", "ops", "abuse_closed", "opted_out"}
 YES = {"yes", "yes correct", "correct", "confirm", "confirmed", "yes please", "yes confirm",
        "ok", "okay", "हाँ", "हां", "हाँ सही है", "हां सही है", "जी हाँ", "haan", "haan sahi hai",
-       "haan theek hai", "haan thik hai", "हाँ ठीक है", "हां ठीक है", "ஆம்", "ஆம் சரி", "சரி"}
+       "haan theek hai", "haan thik hai", "haan chalega", "han chalega", "हाँ चलेगा", "हां चलेगा",
+       "हाँ ठीक है", "हां ठीक है", "ஆம்", "ஆம் சரி", "சரி"}
 NO = {"no", "nope", "no thanks", "नहीं", "नहीं जी", "nahi", "nahin", "இல்லை", "வேண்டாம்"}
 
 
@@ -105,46 +128,52 @@ def schedule_only(text: str) -> bool:
     """Allow the local fast path only for an unambiguous date/slot answer."""
     words = r"day after tomorrow|tomorrow|today|parso[n]?|kal|aaj|परसों|कल|आज|நாளைமறுநாள்|நாளைக்கு|நாளை|இன்று"
     words += "|" + "|".join(word for variants in WEEKDAYS for word in variants)
-    slots = "|".join(word for variants in SLOTS.values() for word in variants)
-    return bool(re.fullmatch(rf"(?:{words}|[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}})?\s*"
-                             rf"(?:(?:{slots}|night|raat|रात|இரவு))?[.!।]?", normalized(text)))
+    day = rf"(?:{words}|[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}})"
+    slot = "(?:" + "|".join(_SLOT_WORDS) + ")"
+    correction = rf"(?:{day}\s+)?{slot}\s+(?:nahi[n]?|nhi|नहीं|नही|வேண்டாம்|வேணாம்)\s*[,;]\s*"
+    return bool(re.fullmatch(rf"(?:{correction})?{day}?\s*{slot}?[.!।]?", normalized(text)))
+
+
+def _schedule_date(text: str, today: date) -> str | None:
+    if match := re.search(r"\b[0-9]{4}-[0-9]{2}-[0-9]{2}\b", text):
+        return match[0]
+    for offset, words in [(2, ("day after tomorrow", "parso", "parson", "परसों", "நாளை மறுநாள்", "நாளைமறுநாள்")),
+                          (1, ("tomorrow", "kal", "कल", "நாளை", "நாளைக்கு")),
+                          (0, ("today", "aaj", "आज", "இன்று"))]:
+        if any(re.search(rf"(?<!\w){word}(?!\w)", text) for word in words):
+            return (today + timedelta(days=offset)).isoformat()
+    for weekday, variants in enumerate(WEEKDAYS):
+        if any(re.search(rf"(?<!\w){word}(?!\w)", text) for word in variants):
+            offset = (weekday - today.weekday()) % 7 or 7
+            return (today + timedelta(days=offset)).isoformat()
+    return None
 
 
 def local_schedule(text: str, today: date) -> dict:
-    text = normalized(text)
+    original = normalized(text)
+    correction = _SCHEDULE_CORRECTION.split(original)[-1]
+    if move := _MOVE_SCHEDULE.search(correction):
+        correction = correction[move.end():]
+    day = _schedule_date(correction, today)
+    if not day and not _SLOT_MENTION.search(correction):
+        correction = original
     result = {}
-    if match := re.search(r"\b[0-9]{4}-[0-9]{2}-[0-9]{2}\b", text):
-        result["date"] = match[0]
-    else:
-        for offset, words in [(2, ("day after tomorrow", "parso", "parson", "परसों", "நாளை மறுநாள்", "நாளைமறுநாள்")),
-                              (1, ("tomorrow", "kal", "कल", "நாளை", "நாளைக்கு")),
-                              (0, ("today", "aaj", "आज", "இன்று"))]:
-            if any(re.search(rf"(?<!\w){word}(?!\w)", text) for word in words):
-                result["date"] = (today + timedelta(days=offset)).isoformat()
-                break
-    if "date" not in result:
-        for weekday, variants in enumerate(WEEKDAYS):
-            if any(re.search(rf"(?<!\w){word}(?!\w)", text) for word in variants):
-                offset = (weekday - today.weekday()) % 7 or 7
-                result["date"] = (today + timedelta(days=offset)).isoformat()
-                break
-    for slot, variants in SLOTS.items():
-        matched = False
-        for word in variants:
-            if word.isascii():
-                if slot == "morning" and re.search(r"\bgood\s+morning\b", text):
-                    continue
-                if re.search(rf"(?<!\w){re.escape(word)}(?!\w)", text):
-                    matched = True
-                    break
-            elif word in text:
-                matched = True
-                break
-        if matched:
-            result["slot"] = slot
-            break
-    if re.search(r"\bnight\b|रात|\braat\b|இரவு", text):
-        result["slot"] = "invalid"
+    if day := day or _schedule_date(original, today):
+        result["date"] = day
+    slots = set()
+    rejected = False
+    for mention in _SLOT_MENTION.finditer(correction):
+        before, after = correction[:mention.start()], correction[mention.end():]
+        word = mention["slot"]
+        if word == "morning" and before.endswith("good "):
+            continue
+        if _REJECTS_NEXT_SLOT.search(before) or _REJECTS_PREVIOUS_SLOT.match(after):
+            rejected = True
+        else:
+            slots.add(_SLOT_WORDS[word])
+    if slots or rejected:
+        # Ambiguity or a rejection without a replacement invalidates any earlier slot.
+        result["slot"] = next(iter(slots)) if len(slots) == 1 else "invalid"
     return result
 
 

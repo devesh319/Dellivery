@@ -73,7 +73,7 @@ Schema creation and additive column upgrades run automatically on startup via `i
 
 ## Security & Privacy Boundaries
 
-- **LLM boundary:** `Extractor` receives only `{language, today_ist, pending_action, text}` after `mask_pii()` redacts phone numbers, emails, introduced names, and street/unit addresses. It has no tool access and cannot invoke the TMS.
+- **LLM boundary:** `Extractor` receives `{language, today_ist, pending_action, text}` after the orchestrator masks common PII patterns and known TMS names, address lines, and pincodes. The known values are stored locally on the conversation for subsequent masking. They are absent from the model context and API schemas. The extractor has no tool access.
 - **Ops & log boundary:** Customer address confirmations are stored in `Message.text` as `[address]`/`address [REDACTED]`; unredacted values are only returned to the submitting session cookie or the HMAC-signed `Customer-Chat-URL` fragment token. `httpx` logs scrub shipment AWBs and pincodes from URLs, and SQLAlchemy disables parameter and row dumps.
 - **Multi-tenant eval isolation:** Eval conversations store their originating tenant key in `eval_tms_api_key` (never returned in API responses) so write-backs never use the deployment's default key.
 
@@ -90,4 +90,4 @@ Schema creation and additive column upgrades run automatically on startup via `i
 | **In-process outreach and reminders** | With `ENABLE_NDR_WORKER=true`, one lifespan poller reads the configured tenant's open feed using the shared per-key limiter. The shipment transaction stores the NDR ID, failed-attempt timestamp, opener, and first deadline together. A separate timer loop rechecks due conversations under the same shipment lock as inbound messages. Replies and takeover cancel the timer. After a restart the persisted deadline resumes, and the handoff delay starts when the reminder is posted. Outreach appears in the web simulator. |
 | **Render free tier** | Service sleeps after 15 minutes of inactivity, so cold starts can add 30–60s to the first request. |
 | **Additive schema upgrades without Alembic** | Fast and zero-boilerplate for SQLite/PostgreSQL pilot deployments; `Conversation` enforces a unique constraint on `(shipment_id, ndr_id)` for fresh schemas, and production should adopt Alembic migrations. |
-| **Known hardening items** | `TimelineEvent` does not yet store redacted write payloads (date/slot, pincode, `Idempotency-Key`); bare customer names/phones from TMS aren't included in `mask_pii()`'s `private_values`; `GET /api/ops/shipments` lacks pagination/search for >1k shipments. |
+| **Known hardening items** | `TimelineEvent` does not yet store redacted write payloads (date/slot, pincode, `Idempotency-Key`); masking unknown names and addresses depends on recognizable text patterns; `GET /api/ops/shipments` lacks pagination/search for >1k shipments. |

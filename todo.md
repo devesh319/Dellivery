@@ -47,3 +47,10 @@ The frontend production build and all 63 pytest tests passed. Both eval hooks re
 - [x] Verify unattended outreach, restart deduplication, and continued-silence handoff in pytest.
 
 The full pytest suite passed 105 tests, and the frontend production build passed.
+
+## Phase 8: Customer-facing regressions
+- [x] Honor slot corrections and require clarification for ambiguous or rejected slots.
+- [x] Confirm explicit opt-outs once and suppress later messaging in all four languages.
+- [x] Regression-test serialized model input and mask manual Ops replies in shared transcripts.
+
+The full pytest suite passed 135 tests, and the offline replay matched all 300 pilot outcomes.

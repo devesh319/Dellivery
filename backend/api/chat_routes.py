@@ -5,7 +5,7 @@ from typing import Annotated
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
-from pydantic import AfterValidator, BaseModel, ConfigDict, SecretStr, StringConstraints
+from pydantic import AfterValidator, BaseModel, ConfigDict, SecretStr, StringConstraints, model_validator
 from sqlalchemy import select
 
 from backend.agent.orchestrator import CONTACT_SUPPRESSED, Orchestrator, PendingTMSWrite, TMSUnavailable
@@ -13,6 +13,7 @@ from backend.api.transcript_session import transcript_owner, valid_customer_chat
 from backend.config import Settings
 from backend.db import read_session
 from backend.models import Conversation
+from backend.safety.pii import mask_pii
 from backend.tms.client import TMSClient
 
 
@@ -50,6 +51,12 @@ class ChatMessage(BaseModel):
     role: str
     text: str
     created_at: Timestamp
+
+    @model_validator(mode="after")
+    def mask_legacy_ops_text(self):
+        if self.role == "ops":
+            self.text = mask_pii(self.text)
+        return self
 
 
 class ConversationState(BaseModel):

@@ -28,10 +28,13 @@ Slot = Literal["morning", "afternoon", "evening"]
 
 class NDRCustomer(BaseModel):
     preferred_language: str | None = None
+    name: str | None = Field(default=None, repr=False)
 
 
 class NDRAddress(BaseModel):
     city: str | None = None
+    line1: str | None = Field(default=None, repr=False)
+    pincode: str | int | None = Field(default=None, repr=False)
 
 
 class NDREvent(BaseModel):

@@ -67,7 +67,7 @@ def initialize_database(engine: Engine) -> None:
             Conversation.__table__: ("ndr_id", "draft", "city", "reminder_sent", "input_tokens",
                                      "output_tokens", "estimated_cost_inr", "eval_tms_api_key",
                                      "human_takeover", "attempted_at", "automatic_outreach",
-                                     "reminder_due_at"),
+                                     "reminder_due_at", "private_values"),
             TimelineEvent.__table__: ("conversation_id", "human_takeover", "tms_http_status"),
         }
         for table, columns in additions.items():
