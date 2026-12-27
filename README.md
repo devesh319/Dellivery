@@ -2,16 +2,43 @@
 
 Dellivery helps customers resolve failed cash-on-delivery (COD) shipments in English, Hindi, Hinglish, and Tamil. The agent can book a re-attempt, correct a serviceable address, record prepaid intent so TMS sends a payment link, or request return to origin. The Ops Console shows shipment metrics, transcripts, and timelines and lets operators take over a conversation.
 
-## Architecture
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the system diagram, data model, safety boundaries, and engineering trade-offs, and [docs/discovery.md](docs/discovery.md) for pilot discovery and metrics.
 
-1. The TMS client polls open Non-Delivery Reports (NDRs) in pages of 50. `TMSClient.poll_ndr` is a one-pass import for a scheduler. The eval start hook looks up a single AWB in the paginated feed.
-2. The orchestrator opens a conversation from the shipment’s NDR reason and language. Customer turns enter through the chat UI or the eval hooks. The agent masks personal data before model-based intent extraction. It validates the requested action and asks the customer to confirm.
-3. The TMS client checks address serviceability and sends confirmed updates with deterministic idempotency keys. It stays below 30 requests per minute per key and retries transient failures.
-4. FastAPI serves the API and the React frontend. The Ops Console at `/ops` and the customer chat at `/chat/<id>` poll every four seconds.
+## Live Deployment & Test Logins
 
-The pilot profiles in [backend/config/brands.json](backend/config/brands.json) configure the tone included in the extraction prompt, supported languages, and automated actions. A known brand falls back to its first configured language and hands disabled actions to Ops. Shipments without a configured brand use the standard pilot behavior.
+- **Live link:** `https://dellivery-ndr-agent-1sku.onrender.com` (`GET /` redirects to `/ops`)
+- **Ops Console:** `https://dellivery-ndr-agent-1sku.onrender.com/ops`
+- **Customer chat:** `https://dellivery-ndr-agent-1sku.onrender.com/chat/<conversation_id>`
+- **Health check:** `https://dellivery-ndr-agent-1sku.onrender.com/health`
+- **Eval API:** `https://dellivery-ndr-agent-1sku.onrender.com/api/eval/conversations`
+- **Test logins:** **No login required** for the pilot demo `/ops` console (documented as an out-of-scope hardening item in [ARCHITECTURE.md](ARCHITECTURE.md)). For unredacted customer address confirmation read-back, open `/chat/<id>` using the `#access=<token>` URL returned in the `Customer-Chat-URL` header of `POST /api/eval/conversations` (or from the browser session that sent the address).
 
-## Local setup
+> **Note:** Deployed on Render's free tier — the first request after 15 minutes of inactivity may take 30–60 seconds to wake up.
+
+## Feature Status
+
+| Requirement | Feature | Status | Notes |
+| --- | --- | --- | --- |
+| **M1** | Discovery note (`docs/discovery.md`, ≤2 pages) | Done | Users, current process, metrics, constraints, scope/non-scope, risks. |
+| **M2** | Resilient TMS client | Done | 29 RPM per-key limiter, `Retry-After`, exponential backoff + jitter, 50/page pagination, deterministic `Idempotency-Key`. `poll_ndr()` is one-pass (no background scheduler yet). |
+| **M3** | Multilingual conversation agent | Done | 5 reason openers × 4 languages (EN/HI/Hinglish/TA), structured extraction, confirmation gate, pincode check, abuse/discount handlers, 1-reminder cap. `no_reply()` is implemented and tested but not yet wired to a live timer/Ops button. |
+| **M4** | TMS write-back & event timeline | Done | Durable `writing`/`stopping` states, synchronous eval writes, HTTP status logging, Ops retry endpoint for failed writes. |
+| **M5** | Ops Console (`/ops`) & chat simulator (`/chat/:id`) | Done | 6 KPIs (incl. ₹ cost/rescue), filters, masked transcript, timeline, human takeover, manual reply, handback, 4s polling. |
+| **M6** | Safety (PII masking, policy, STOP opt-out) | Done | LLM payload masking, `httpx` URL redaction, SQL parameter hiding, no refund/discount promises, durable STOP opt-out across sibling conversations. |
+| **G1** | 300-case eval harness & ₹ cost/rescue | Done | 300/300 offline & recorded live `gpt-4o-mini` run (`₹0.0076` token cost per rescued shipment). |
+| **G2** | Per-brand configuration (`brands.json`) | Partial | 10 brands configured; enforcement for `languages` and `allowed_actions` works. `tone` is passed to the classifier only (replies use static templates). |
+| **Bonus** | Pincode serviceability check | Done | Verified via `GET /v1/pincodes/{pincode}` before proposing and writing address updates. |
+| **Bonus** | Hindi & Tamil script replies | Done | Full Devanagari and Tamil script openers, confirmations, validation, and policy replies. |
+| **Bonus** | Outbound voice call for non-responders | Not built | Listed as out of scope for the 5-day pilot. |
+
+## Architecture Summary
+
+1. The TMS client polls open Non-Delivery Reports (NDRs) in pages of 50. `TMSClient.poll_ndr` is a one-pass import for a scheduler; the eval start hook looks up a single AWB in the paginated feed.
+2. The orchestrator opens a conversation from the shipment’s NDR reason and language. Customer turns enter through `/chat/:id` or `/api/eval/*`. The agent masks personal data before model-based intent extraction, validates the requested action, and asks the customer to confirm.
+3. The TMS client checks address serviceability and sends confirmed updates with deterministic idempotency keys (`{ndr_id}:{action}`), staying below 30 requests/min/key with retries and backoff.
+4. FastAPI serves the API and the React frontend (`/` → `/ops`, `/chat/<id>`), polling every four seconds.
+
+## Local Setup
 
 Install Python 3.12, [uv](https://docs.astral.sh/uv/), and Node.js 24. Copy `.env.example` and fill in your sandbox and model credentials.
 
@@ -23,7 +50,7 @@ npm --prefix frontend run build
 uv run uvicorn backend.main:app --reload
 ```
 
-Open `http://localhost:8000/ops`. For PostgreSQL, install the database driver with `uv sync --locked --extra postgres`.
+Open `http://localhost:8000` (redirects to `/ops`). For PostgreSQL, install the driver with `uv sync --locked --extra postgres`.
 
 | Variable | Purpose |
 | --- | --- |
@@ -33,7 +60,7 @@ Open `http://localhost:8000/ops`. For PostgreSQL, install the database driver wi
 | `INPUT_INR_PER_MILLION`, `OUTPUT_INR_PER_MILLION` | Estimated token prices in INR. Defaults are 13 and 52. |
 | `ENABLE_EVAL_HOOKS` | Set to `true` before starting FastAPI to enable the eval routes. Defaults to `false`. |
 
-## Container deployment
+## Container Deployment
 
 ```sh
 docker build -t dellivery .
@@ -41,9 +68,9 @@ docker run --rm -p 8000:8000 --env-file .env \
   -v dellivery-data:/data dellivery
 ```
 
-The image builds the frontend in a Node stage and installs locked Python 3.12 dependencies with uv. The runtime serves API and UI on port 8000 and exposes `GET /health`. A relative SQLite URL stores data under `/data`. Set `DATABASE_URL` to use PostgreSQL and keep one app process per sandbox key so its rate limiter covers the key’s traffic.
+The multi-stage image builds the frontend with Node 24 and installs locked Python 3.12 dependencies with `uv`. Uvicorn runs with `--proxy-headers --forwarded-allow-ips='*'` on `${PORT:-8000}` and exposes `GET /health`. A relative SQLite URL stores data under `/data`. Set `DATABASE_URL` for PostgreSQL and keep one process per sandbox key so its in-memory rate limiter covers the key's traffic.
 
-## Eval hooks
+## Eval Hooks
 
 Set `ENABLE_EVAL_HOOKS=true` and restart FastAPI. Use an open sandbox AWB and its tenant key.
 
@@ -52,9 +79,11 @@ Set `ENABLE_EVAL_HOOKS=true` and restart FastAPI. Use an open sandbox AWB and it
 | `POST /api/eval/conversations` | `{"awb":"<open-sandbox-awb>","tms_api_key":"<sandbox-tenant-key>"}` | `{"conversation_id":1,"messages":[{"text":"<opening message>"}]}` |
 | `POST /api/eval/conversations/{id}/messages` | `{"text":"<customer message>"}` | `{"messages":[{"text":"<agent reply>"}]}` |
 
-Message arrays may be empty. The message hook runs the agent and completes any authorized TMS write-back synchronously before returning success. Keep the hooks disabled outside the sandbox demo and automated evaluation.
+Message arrays may be empty. The message hook runs the agent and completes any authorized TMS write-back synchronously before returning success. Keep the hooks disabled outside sandbox demos and automated evaluation.
 
-The recorded Phase 4 harness run matched **300/300** expected outcomes with live `gpt-4o-mini` and mocked TMS. The estimated model cost was **₹0.0076 per correctly rescued shipment**. [Benchmark notes](todo.md#phase-4-eval-hooks--offline-benchmark)
+## Tests & Benchmark
+
+The recorded Phase 4 harness run matched **300/300** expected outcomes with live `gpt-4o-mini` and mocked TMS (`95,547` input / `2,990` output tokens, estimated model cost **₹0.0076 per correctly rescued shipment**; see [results/results_sample_conversations.txt](results/results_sample_conversations.txt) and [todo.md](todo.md#phase-4-eval-hooks--offline-benchmark)). Note: this covers LLM token cost only and excludes WhatsApp messaging, hosting, DB, and human escalation costs.
 
 ```sh
 uv run pytest
@@ -62,12 +91,18 @@ uv run python eval/run_eval.py
 uv run python eval/run_eval.py --live-model
 ```
 
-## Demo walkthrough
+## Demo Walkthrough
 
-- Ops Console URL: `https://<demo-host>/ops`
-- Customer chat URL: `https://<demo-host>/chat/<conversation_id>`
-- Eval API URL: `https://<demo-host>/api/eval/conversations`
+1. Start a conversation via `POST /api/eval/conversations` with a test AWB and tenant key. Open `/chat/<conversation_id>` (use the `Customer-Chat-URL` header for unredacted address read-back) and locate the AWB in `/ops`.
+2. Ask for another attempt 1–3 days ahead in IST (excluding Sundays) with `morning`, `afternoon`, or `evening`. Confirm the proposed details in a separate message and verify the write event in the Ops timeline.
+3. Open a second conversation to test human takeover: click **Take Over** in `/ops`, send a manual reply, verify it appears in `/chat/<id>`, and click **Hand Back to AI**.
 
-1. Start a conversation through the eval start hook with a test AWB. Open the customer chat using the returned ID and locate the AWB in the Ops Console.
-2. In the chat, ask for another attempt by giving an eligible date and slot. Choose a date one to three days away in IST, skipping Sunday, and use morning, afternoon, or evening. Confirm the proposed details in a separate message and check the write result in the Ops timeline.
-3. Open a second test conversation to demonstrate takeover. Take over from Ops, send a manual reply, check that it appears in chat, and hand the conversation back to the agent.
+## AI Usage Log
+
+- **Tools used:** Coding assistants (Cursor / Codex / Antigravity) following the phase-by-phase plan in `todo.md` and guardrails in `AGENTS.md`.
+- **Where AI helped:** Scaffolding FastAPI/SQLAlchemy models, drafting the async `TMSClient` rate-limiter/retry logic, building `respx` and `pytest` failure simulations, refining structured-output prompt definitions (improving live `gpt-4o-mini` eval from **191/300 → 300/300**), generating the React/Tailwind Ops Console and chat UI, and running a read-only audit against the contest rubric.
+- **What was manually tested & caught:**
+  - Verified live TMS sandbox responses (`data` key vs `events` alias) and synchronous eval write-backs.
+  - Ran 10 end-to-end REST scenarios (`tests-running/`, `results/running_tests.txt`), catching UX bugs in confirmation repeats (`"Haan thik hai"`, `"Haan cancel kar do"`), discount-fallback returns, and missing customer STOP messages in transcripts — subsequently fixed with regression tests.
+  - Audited git history, purged a committed sandbox `tms_api_key` from `apis.rest` / `apis-local.rest`, rotated the sandbox key, and updated docs (`ARCHITECTURE.md`, `docs/discovery.md`, `README.md`) to match exact submission requirements.
+- **Where AI was intentionally restricted:** The runtime agent uses AI **only** for PII-masked intent classification (`Extractor`). All state transitions, date/slot/pincode validation, opt-out enforcement, idempotent TMS writes, and customer-facing wording remain deterministic Python code.

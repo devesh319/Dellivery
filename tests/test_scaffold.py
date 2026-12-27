@@ -34,6 +34,14 @@ def test_health(app):
     assert queries == []
 
 
+def test_root_redirects_to_ops(app):
+    with TestClient(app) as client:
+        response = client.get("/", follow_redirects=False)
+
+    assert response.status_code == 307
+    assert response.headers["location"] == "/ops"
+
+
 @pytest.mark.parametrize(
     "raw_url, expected_driver, expects_prepare_disabled",
     [
