@@ -16,8 +16,11 @@ _OPT_OUT = re.compile(
     r"(?:message|text|contact)|(?:do not|don't|dont) send (?:me )?(?:any )?(?:messages?|texts?)|(?:messages?|texts?)\s+(?:send\s+)?band\s+karo|bhejna\s+band\s+karo|"
     r"(?:message|msg)\s+mat\s+(?:bhejo|karo))\b"
     r"|\bstop\s+(?:reaching\s+out|getting\s+in\s+touch)(?:\s+to\s+me|\s+with\s+me)?\b"
-    r"|\bno more (?:delivery )?(?:messages?|texts?|notifications?|updates?)\b"
+    r"|\bno more (?:delivery )?(?:messages?|texts?|notifications?|updates?)\b(?!\s+(?:to|of)\s+(?:my|the)\s+(?:address|slot|order))"
     r"|\b(?:don't|do not) want (?:to receive )?(?:any )?(?:more|further) (?:delivery )?(?:messages?|texts?|notifications?|updates?)\b"
+    r"|\b(?:please )?(?:do not|don't|dont|never) send (?:me )?(?:any )?(?:delivery )?(?:notifications?|updates?|messages?|texts?)\b"
+    r"|\b(?:take|remove) my (?:number|phone number) (?:off|from) (?:your|the) (?:contact |mailing )?list\b"
+    r"|\b(?:mujhe )?(?:aur |ab )?(?:messages?|msg|sms|notifications?|updates?) (?:nahi[n]?|nhi) chahiye\b"
     r"|\b(?:remove|take) me (?:off|from) (?:your|the) (?:mailing|contact|message|sms) list\b"
     r"|\b(?:don't|do not|never)\s+(?:reach out|get in touch)\b|\bstop bhejna\b"
     r"|\b(?:msg|messages?|sms|updates?|notifications?)\s+(?:bhejna\s+)?(?:mat\s+bhej\w*|band\s+(?:kar\s*do|karna|karo))\b"
@@ -59,7 +62,7 @@ _NAME = re.compile(
     re.IGNORECASE,
 )
 _CONTACT_NAME = re.compile(
-    r"\b(?i:ask|text|contact|call)\s+([A-Z][a-z]+(?:[ '-][A-Z][a-z]+){1,3})\b"
+    r"\b(?i:ask|text|contact|call)\s+([A-Z][a-z]+(?:[ '-][A-Z][a-z]+){0,3})\b"
 )
 _UNIT = r"(?:[a-z]{1,3}[-/])?\d{1,5}[a-z]?(?:[-/]\d+[a-z]?)*(?![\w/-])"
 _STREET = (
@@ -75,6 +78,10 @@ _ADDRESS = re.compile(
     rf"(?!(?:[ap]\.?m\.?|days?|hours?|minutes?|weeks?)\b){_STREET})",
     re.IGNORECASE,
 )
+_LOCALITY = re.compile(
+    r"\b(?:[A-Z][a-z]+ +){1,3}(?:Vihar|Nagar|Residency|Enclave)"
+    r"(?:,? +(?:Building|Block|Tower) +[A-Za-z0-9-]+)?\b"
+)
 _LABELED_ADDRESS = re.compile(
     r"(?<!\w)(?:address|delivery address|pata|पता|முகவரி|mugavari)[ \t]*[:=][ \t]*"
     r"([^\s.!?।;\[\]][^.!?।;\r\n\[\]]*)",
@@ -84,7 +91,7 @@ _LABELED_ADDRESS = re.compile(
 
 def mask_pii(text: str, *, private_values: tuple[str, ...] = ()) -> str:
     """Replace PII spans while preserving surrounding text and formatting."""
-    spans = [match.span() for pattern in (_PHONE, _EMAIL, _ADDRESS) for match in pattern.finditer(text)]
+    spans = [match.span() for pattern in (_PHONE, _EMAIL, _ADDRESS, _LOCALITY) for match in pattern.finditer(text)]
     for pattern in (_NAME, _CONTACT_NAME, _LABELED_ADDRESS):
         spans.extend(match.span(1) for match in pattern.finditer(text))
     for private in private_values:

@@ -28,7 +28,7 @@ _REJECTS_PREVIOUS_SLOT = re.compile(
 _SCHEDULE_CORRECTION = re.compile(
     r"(?<!\w)(?:actually|बल्कि|उसकी जगह|uski jagah|"
     r"iske badle|அதற்குப் பதிலாக|அதற்கு பதிலாக)(?!\w)"
-    r"|(?<!\w)(?:nahi[n]?|nhi|नहीं|नही|வேண்டாம்|வேணாம்)\s*[,;]\s*"
+    r"|(?<!\w)(?:nahi[n]?|nhi|mat bhejo|नहीं|नही|मत भेजो|வேண்டாம்|வேணாம்)\s*[,;]\s*"
 )
 _MOVE_SCHEDULE = re.compile(
     r"\b(?:move|change|shift|switch|reschedule)\b.+?\s+to\s+(?=\w)"
@@ -134,19 +134,48 @@ def schedule_only(text: str) -> bool:
     return bool(re.fullmatch(rf"(?:{correction})?{day}?\s*{slot}?[.!।]?", normalized(text)))
 
 
+_RELATIVE_DAYS = {
+    word: offset for offset, words in enumerate((
+        ("today", "aaj", "आज", "இன்று"),
+        ("tomorrow", "kal", "कल", "நாளை", "நாளைக்கு"),
+        ("day after tomorrow", "parso", "parson", "परसों", "நாளை மறுநாள்", "நாளைமறுநாள்"),
+    )) for word in words
+}
+_WEEKDAY_NUMBERS = {word: idx for idx, variants in enumerate(WEEKDAYS) for word in variants}
+_DATE_MENTION = re.compile(
+    r"(?<!\w)(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|"
+    + "|".join(sorted((*_RELATIVE_DAYS, *_WEEKDAY_NUMBERS), key=len, reverse=True)) + r")(?!\w)"
+)
+_REJECTS_NEXT_DAY = re.compile(
+    r"(?<!\w)(?:not|never|don't|dont|cannot|can't|instead of|rather than)"
+    r"(?:\s+(?:come|deliver|make it|on|do|schedule|send|it)){0,3}\s+$"
+)
+_REJECTS_PREVIOUS_DAY = re.compile(
+    r"^\s*(?:doesn['’]t work|won['’]t work|is no good|nahi[n]?|nhi|नहीं|வேண்டாம்)(?!\w)"
+)
+
+
 def _schedule_date(text: str, today: date) -> str | None:
-    if match := re.search(r"\b[0-9]{4}-[0-9]{2}-[0-9]{2}\b", text):
-        return match[0]
-    for offset, words in [(2, ("day after tomorrow", "parso", "parson", "परसों", "நாளை மறுநாள்", "நாளைமறுநாள்")),
-                          (1, ("tomorrow", "kal", "कल", "நாளை", "நாளைக்கு")),
-                          (0, ("today", "aaj", "आज", "இன்று"))]:
-        if any(re.search(rf"(?<!\w){word}(?!\w)", text) for word in words):
-            return (today + timedelta(days=offset)).isoformat()
-    for weekday, variants in enumerate(WEEKDAYS):
-        if any(re.search(rf"(?<!\w){word}(?!\w)", text) for word in variants):
-            offset = (weekday - today.weekday()) % 7 or 7
-            return (today + timedelta(days=offset)).isoformat()
-    return None
+    candidates = set()
+    rejected = False
+    for mention in _DATE_MENTION.finditer(text):
+        if (_REJECTS_NEXT_DAY.search(text[:mention.start()].replace("’", "'"))
+                or _REJECTS_PREVIOUS_DAY.match(text[mention.end():])):
+            rejected = True
+            continue
+        word = mention[0]
+        if word in _RELATIVE_DAYS:
+            offset = _RELATIVE_DAYS[word]
+        elif word in _WEEKDAY_NUMBERS:
+            offset = (_WEEKDAY_NUMBERS[word] - today.weekday()) % 7 or 7
+        else:
+            candidates.add(word)
+            continue
+        candidates.add((today + timedelta(days=offset)).isoformat())
+    if len(candidates) == 1:
+        return candidates.pop()
+    # An explicit rejection or conflict must also invalidate any previously proposed date.
+    return "invalid" if candidates or rejected else None
 
 
 def local_schedule(text: str, today: date) -> dict:
@@ -167,7 +196,10 @@ def local_schedule(text: str, today: date) -> dict:
         word = mention["slot"]
         if word == "morning" and before.endswith("good "):
             continue
-        if _REJECTS_NEXT_SLOT.search(before) or _REJECTS_PREVIOUS_SLOT.match(after):
+        # A rejected delivery date can carry its own slot ("don't come tomorrow morning").
+        clause = re.split(r"[,;.!?।]|\bbut\b", before)[-1]
+        if (_schedule_date(clause, today) == "invalid" or
+                _REJECTS_NEXT_SLOT.search(before) or _REJECTS_PREVIOUS_SLOT.match(after)):
             rejected = True
         else:
             slots.add(_SLOT_WORDS[word])

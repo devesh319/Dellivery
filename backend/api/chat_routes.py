@@ -75,6 +75,7 @@ class ConversationState(BaseModel):
 class ChatTranscript(BaseModel):
     conversation: ConversationState
     awb: str
+    can_send: bool
     messaging_closed: bool
     messages: list[ChatMessage]
 
@@ -92,15 +93,16 @@ async def _transcript(request: Request, conversation_id: int, owner: str | None,
             Conversation.shipment_id == chat.shipment_id,
             Conversation.status.in_(CONTACT_SUPPRESSED),
         ).limit(1))
-        customer_link = request.app.state.settings.enable_eval_hooks and valid_customer_chat_token(
-            request, response, chat.eval_tms_api_key, chat.id)
+        key = chat.eval_tms_api_key or request.app.state.settings.tms_api_key.get_secret_value()
+        customer_link = (not chat.eval_tms_api_key or request.app.state.settings.enable_eval_hooks) and (
+            valid_customer_chat_token(request, response, key, chat.id))
         messages = []
         for row in chat.messages:
             message = ChatMessage.model_validate(row)
             if row.customer_text is not None and (customer_link or (owner and row.transcript_owner == owner)):
                 message.text = row.customer_text
             messages.append(message)
-        return ChatTranscript(conversation=chat, awb=chat.shipment.awb, messages=messages,
+        return ChatTranscript(can_send=customer_link, conversation=chat, awb=chat.shipment.awb, messages=messages,
                               messaging_closed=suppressed is not None or chat.status in {"resolved", "abuse_closed"})
 
 
@@ -128,6 +130,8 @@ async def post_message(conversation_id: int, body: MessageRequest, request: Requ
     engine = request.app.state.db_engine
     settings = await conversation_tms_settings(engine, request.app.state.settings, conversation_id)
 
+    if not valid_customer_chat_token(request, response, settings.tms_api_key.get_secret_value(), conversation_id):
+        raise HTTPException(403, "Open your private customer chat link to send a message")
     try:
         async with AsyncExitStack() as stack:
             tms = None

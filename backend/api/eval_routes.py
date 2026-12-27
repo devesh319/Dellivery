@@ -1,5 +1,8 @@
 """Sandbox eval hooks. The application mounts these only when explicitly enabled."""
 
+import logging
+import re
+import secrets
 from typing import Annotated
 
 import httpx
@@ -7,12 +10,15 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, SecretStr, StringConstraints
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from backend.agent.orchestrator import Orchestrator, PendingTMSWrite
 from backend.api.transcript_session import customer_chat_token, transcript_owner
-from backend.models import Conversation
+from backend.db import write_transaction
+from backend.models import Conversation, EvalSession
 from backend.tms.client import TMSClient
 
 
@@ -50,10 +56,39 @@ class Started(Replies):
     conversation_id: int
 
 
-def _stored_key(engine, conversation_id: int) -> str | None:
+def redact_eval_access_log(record: logging.LogRecord) -> bool:
+    # Uvicorn's access logger receives (client, method, path, HTTP version, status).
+    if isinstance(record.args, tuple) and len(record.args) == 5:
+        client, method, path, version, status = record.args
+        if isinstance(path, str) and path.startswith("/api/eval/conversations/"):
+            path = re.sub(r"/conversations/\d+/messages", "/conversations/[redacted]/messages", path)
+            record.args = (client, method, path, version, status)
+    return True
+
+
+async def _eval_handle(engine, chat_id: int) -> int:
+    # Keep stateless judge calls compatible with JSON numbers and JavaScript integer precision.
+    async with write_transaction(engine, chat_id=chat_id) as db:
+        session = db.get(EvalSession, chat_id)
+        if session is not None:
+            return session.handle
+        while True:
+            handle = 2**52 + secrets.randbelow(2**52)
+            try:
+                with db.begin_nested():
+                    db.add(EvalSession(conversation_id=chat_id, handle=handle))
+                return handle
+            except IntegrityError:
+                if db.scalar(select(EvalSession.handle).where(EvalSession.handle == handle)) is None:
+                    raise
+
+
+def _eval_chat(engine, handle: int):
+    if not 2**52 <= handle < 2**53:
+        return None
     with Session(engine) as db:
-        chat = db.get(Conversation, conversation_id)
-        return chat.eval_tms_api_key if chat else None
+        return db.execute(select(Conversation.id, Conversation.eval_tms_api_key)
+                          .join(EvalSession).where(EvalSession.handle == handle)).one_or_none()
 
 
 @router.post("/conversations")
@@ -71,7 +106,7 @@ async def start_conversation(body: StartRequest, request: Request, response: Res
                     token = customer_chat_token(body.tms_api_key.get_secret_value(), chat_id)
                     response.headers["Customer-Chat-URL"] = f"{request.base_url}chat/{chat_id}#access={token}"
                     response.headers["Cache-Control"] = "no-store"
-                    return Started(conversation_id=chat_id, messages=[EvalMessage(text=m) for m in messages])
+                    return Started(conversation_id=await _eval_handle(engine, chat_id), messages=[EvalMessage(text=m) for m in messages])
     except httpx.HTTPStatusError as exc:
         status = exc.response.status_code
         if status in (401, 403):
@@ -88,15 +123,16 @@ async def start_conversation(body: StartRequest, request: Request, response: Res
 @router.post("/conversations/{conversation_id}/messages")
 async def post_message(conversation_id: int, body: EvalMessage, request: Request, response: Response) -> Replies:
     engine = request.app.state.db_engine
-    key = await run_in_threadpool(_stored_key, engine, conversation_id)
-    if key is None:
+    record = await run_in_threadpool(_eval_chat, engine, conversation_id)
+    if record is None:
         raise HTTPException(404, "Eval conversation not found")
+    chat_id, key = record
     settings = request.app.state.settings.model_copy(update={"tms_api_key": SecretStr(key)})
     try:
         async with TMSClient(settings) as tms:
             response.headers["Cache-Control"] = "no-store"
             agent = Orchestrator(engine, tms, settings=settings, transcript_owner=transcript_owner(request, response))
-            messages = await agent.receive(conversation_id, body.text)
+            messages = await agent.receive(chat_id, body.text)
     except LookupError:
         raise HTTPException(404, "Eval conversation not found") from None
     except PendingTMSWrite:

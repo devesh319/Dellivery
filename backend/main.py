@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -9,7 +10,7 @@ from starlette.concurrency import run_in_threadpool
 
 from backend.agent.orchestrator import Orchestrator
 from backend.api.chat_routes import router as chat_router
-from backend.api.eval_routes import router as eval_router
+from backend.api.eval_routes import redact_eval_access_log, router as eval_router
 from backend.api.ops_routes import router as ops_router
 from backend.config import Settings
 from backend.db import create_database_engine, initialize_database
@@ -48,6 +49,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(ops_router)
     app.include_router(chat_router)
     if settings.enable_eval_hooks:
+        logging.getLogger("uvicorn.access").addFilter(redact_eval_access_log)
         app.include_router(eval_router)
 
     assets = FRONTEND_DIST / "assets"

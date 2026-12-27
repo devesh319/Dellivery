@@ -5,7 +5,7 @@ import hmac
 import re
 import secrets
 
-from fastapi import Request, Response
+from fastapi import HTTPException, Request, Response
 
 
 _COOKIE = "dellivery_transcript"
@@ -21,6 +21,17 @@ def transcript_owner(request: Request, response: Response | None = None) -> str 
                             secure=request.url.scheme == "https")
     return hashlib.sha256(token.encode()).hexdigest()
 
+
+
+def has_operator_access(request: Request) -> bool:
+    key = request.app.state.settings.ops_access_key.get_secret_value()
+    supplied = request.headers.get("Authorization", "")
+    return bool(key) and hmac.compare_digest(supplied.encode(), f"Bearer {key}".encode())
+
+
+def require_operator(request: Request) -> None:
+    if not has_operator_access(request):
+        raise HTTPException(403, "Operator access required")
 
 
 def customer_chat_token(key: str, conversation_id: int) -> str:

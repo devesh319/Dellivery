@@ -9,6 +9,7 @@ from pydantic import SecretStr
 from sqlalchemy.orm import Session
 
 from backend.agent.extractor import Extractor
+from backend.api.transcript_session import customer_chat_token
 from backend.config import Settings
 from backend.main import create_app
 from backend.models import Conversation, Message, Shipment, TimelineEvent
@@ -21,9 +22,10 @@ TMS_URL = "https://tms.example.test"
 @pytest.fixture
 def client(tmp_path):
     settings = Settings(database_url=f"sqlite:///{tmp_path / 'ops.db'}", enable_eval_hooks=False,
-                        tms_base_url=TMS_URL, tms_api_key=SecretStr("sandbox-test"),
+                        ops_access_key=SecretStr("unit-test-operator"), tms_base_url=TMS_URL, tms_api_key=SecretStr("sandbox-test"),
                         openai_api_key=SecretStr(""))
     with TestClient(create_app(settings)) as client:
+        client.headers["Authorization"] = f"Bearer {settings.ops_access_key.get_secret_value()}"
         yield client
 
 
@@ -46,6 +48,7 @@ def test_takeover_manual_reply_and_handback(client, monkeypatch):
         db.commit()
 
     ops = f"{OPS}/conversations/{chat_id}"
+    client.headers["X-Customer-Chat-Token"] = customer_chat_token("sandbox-test", chat_id)
     customer = f"{CHAT}/{chat_id}"
     assert client.post(f"{ops}/reply", json={"text": "Hello"}).status_code == 409
     assert client.post(f"{ops}/takeover").json() == {"human_takeover": True}
@@ -103,6 +106,7 @@ def test_stop_still_applies_during_takeover(client):
         db.commit()
 
     stop = respx.post(f"{TMS_URL}/v1/shipments/SUPPRESSED/opt-out").mock(return_value=httpx.Response(200))
+    client.headers["X-Customer-Chat-Token"] = customer_chat_token("sandbox-test", chat_id)
     customer = f"{CHAT}/{chat_id}/messages"
     stopped = client.post(customer, json={"text": "STOP"}).json()
     assert stopped["conversation"]["status"] == "opted_out"
@@ -194,6 +198,7 @@ def test_takeover_masks_pii_in_ops_transcript(client):
         chat_id = chat.id
         db.commit()
 
+    client.headers["X-Customer-Chat-Token"] = customer_chat_token("sandbox-test", chat_id)
     raw = "Call me on 9876543210, my email is priya@example.com"
     client.post(f"{CHAT}/{chat_id}/messages", json={"text": raw})
     ops_detail = client.get(f"{OPS}/shipments/MASKED-TAKEOVER").text
@@ -229,3 +234,22 @@ def test_remind_endpoint_and_conversation_status_filter(client):
 
     assert len(client.get(f"{OPS}/shipments", params={"conversation_status": "ops"}).json()) == 1
     assert client.post(f"{OPS}/conversations/999/remind").status_code == 404
+
+
+def test_public_dashboard_is_read_only_and_private_chat_link_is_scoped(client):
+    with Session(client.app.state.db_engine) as db:
+        chat = add_chat(db, "PRIVATE")
+        cid = chat.id
+        other = add_chat(db, "OTHER").id
+        db.commit()
+    detail = "/api/ops/shipments/PRIVATE"
+    link = client.get(detail).json()["customer_chat_url"]
+    client.headers.pop("Authorization")
+    public = client.get(detail).json()
+    assert not public["can_operate"] and public["customer_chat_url"] is None
+    for action in ("takeover", "remind", "retry-write", "reply"):
+        assert client.post(f"{OPS}/conversations/{cid}/{action}", json={"text":"hello"}).status_code == 403
+    assert client.post(f"{CHAT}/{cid}/messages", json={"text":"hello"}).status_code == 403
+    token = {"X-Customer-Chat-Token": link.split("#access=")[1]}
+    assert client.post(f"{CHAT}/{other}/messages", headers=token, json={"text":"hello"}).status_code == 403
+    assert client.post(f"{CHAT}/{cid}/messages", headers=token, json={"text":"tomorrow morning"}).status_code == 200

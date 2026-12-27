@@ -73,7 +73,7 @@ def test_database_persists_shipment_history(app):
     with TestClient(app):
         engine = app.state.db_engine
         assert set(inspect(engine).get_table_names()) == {
-            "shipments", "conversations", "messages", "timeline_events",
+            "shipments", "conversations", "messages", "timeline_events", "eval_sessions",
         }
 
         with Session(engine) as session:

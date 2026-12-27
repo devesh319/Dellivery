@@ -141,6 +141,8 @@ def test_pii_masks_private_values_and_email():
 
 
 @pytest.mark.parametrize("message,private", [
+    ("Contact Asha about the parcel", "Asha"),
+    ("I will be at Tulsi Vihar, Building C. Can I pay online?", "Tulsi Vihar, Building C"),
     ("Please text Dev Example about the parcel", "Dev Example"),
     ("Pata: Gulmohar Enclave; kal bhejo", "Gulmohar Enclave"),
     ("पता: 42 नेहरू मार्ग; कल भेजें", "42 नेहरू मार्ग"),
@@ -151,6 +153,18 @@ def test_masks_unstructured_contact_details(message, private):
     assert private not in masked
     assert "[REDACTED]" in masked
     assert mask_pii(masked) == masked
+
+
+@pytest.mark.anyio
+async def test_unlisted_recipient_and_locality_stay_out_of_model_request(service, respx_mock):
+    route = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        json=model_reply("prepaid", language="en"))
+    cid, _ = await service.start(1, "N1", "en")
+    await service.receive(cid, "Contact Asha about the parcel. I will be at Tulsi Vihar, Building C. Can I pay online?")
+    wire = json.loads(route.calls.last.request.content)
+    cue = json.loads(wire["messages"][1]["content"])["text"]
+    assert "pay online" in cue and cue.count("[REDACTED]") == 2
+    assert all(value not in cue for value in ("Asha", "Tulsi", "Building C"))
 
 
 @pytest.mark.anyio
@@ -244,6 +258,9 @@ async def test_stop_is_immediate_and_durable(service, stop):
 @pytest.mark.parametrize("language,phrase", [
     ("en", "Please stop reaching out to me"),
     ("en", "No more delivery notifications"),
+    ("en", "Please take my number off your list"),
+    ("en", "Please do not send delivery notifications anymore"),
+    ("hinglish", "Mujhe aur message nahi chahiye"),
     ("hinglish", "Mujhe delivery updates band kar do"),
     ("hi", "कृपया मुझसे संपर्क न करें"),
     ("ta", "தயவுசெய்து என்னைத் தொடர்பு கொள்ள வேண்டாம்"),
@@ -262,7 +279,7 @@ async def test_explicit_opt_out_paraphrase_suppresses_all_followups(service, lan
 
 
 @pytest.mark.parametrize("phrase", [
-    "Don't stop reaching out", "Stop wasting my time", "Don't opt out", "Don't stop texting me",
+    "Don't stop reaching out", "Stop wasting my time", "No more updates to my address.", "Don't opt out", "Don't stop texting me",
 ])
 def test_opt_out_requires_withdrawal_of_contact(phrase):
     assert not is_opt_out(phrase)
@@ -294,6 +311,24 @@ async def test_corrected_slot_is_proposed_then_written(service, respx_mock, lang
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("request_text", [
+    "Do not come tomorrow; Wednesday evening works.",
+    "Don't come tomorrow morning; Wednesday evening works.",
+])
+async def test_rejected_relative_day_and_accepted_weekday(service, respx_mock, request_text):
+    service.today = lambda: date(2026, 12, 27)
+    respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        json=model_reply("reattempt", language="en", day="2026-12-28", slot="evening"))
+    cid, _ = await service.start(1, "N1", "en")
+    assert await service.receive(cid, request_text) == [
+        localized(REPLIES["confirm_reattempt"], "en").format(details="2026-12-30 (evening)")]
+    service.tms.reattempt.assert_not_called()
+    await service.receive(cid, "Yes")
+    service.tms.reattempt.assert_awaited_once_with("A1", "N1", date=date(2026, 12, 30),
+                                                 slot="evening", note="")
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("correction,day", [
     ("kal shaam nhi, parso subah", date(2026, 12, 29)),
     ("parso shaam nahi, kal subah", date(2026, 12, 28)),
@@ -311,7 +346,7 @@ async def test_hinglish_slot_correction_and_haan_chalega_from_hindi_chat(service
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("message", ["Not morning", "Tomorrow morning or evening"])
+@pytest.mark.parametrize("message", ["Not morning", "Tomorrow morning or evening", "Please don’t come tomorrow morning", "Tomorrow or Saturday evening"])
 async def test_rejected_or_ambiguous_slot_cannot_reuse_old_proposal(service, respx_mock, message):
     respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
         json=model_reply("reattempt", language="en", day="2026-12-25", slot="morning"))

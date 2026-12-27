@@ -54,3 +54,9 @@ The full pytest suite passed 105 tests, and the frontend production build passed
 - [x] Regression-test serialized model input and mask manual Ops replies in shared transcripts.
 
 The full pytest suite passed 135 tests, and the offline replay matched all 300 pilot outcomes.
+
+## Phase 9: Rejected dates, contact preferences, and demo access
+- [x] Test rejected dates, ambiguous dates, and a confirmed replacement weekday.
+- [x] Cover the audit's opt-out paraphrases and shared-transcript/model-input masking cases.
+- [x] Require operator access for Ops mutations and scoped credentials for customer and eval turns.
+- [x] Verify 149 pytest tests, all 300 offline replay outcomes, and the frontend production build.

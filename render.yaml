@@ -18,5 +18,7 @@ services:
         value: https://d2fx6o52qv8n2b.cloudfront.net
       - key: TMS_API_KEY
         sync: false
+      - key: OPS_ACCESS_KEY
+        sync: false
       - key: OPENAI_API_KEY
         sync: false

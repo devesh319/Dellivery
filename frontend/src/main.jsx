@@ -10,8 +10,11 @@ const languages = { en: 'English', hi: 'Hindi', hinglish: 'Hinglish', ta: 'Tamil
 const closedStatuses = ['resolved', 'abuse_closed', 'stopping', 'opted_out']
 const pendingWriteDetail = 'TMS write pending retry'
 
-async function api(path, { body, signal } = {}) {
+let operatorKey = ''
+
+async function api(path, { body, signal, accessKey = operatorKey } = {}) {
   const headers = {}
+  if (accessKey && path.startsWith('/api/ops/')) headers.Authorization = `Bearer ${accessKey}`
   const token = new URLSearchParams(window.location.hash.slice(1)).get('access')
   if (token && path.startsWith('/api/chat/conversations/')) headers['X-Customer-Chat-Token'] = token
   if (body) headers['Content-Type'] = 'application/json'
@@ -195,16 +198,16 @@ function ShipmentDetail({ awb, onClose, refreshList }) {
       {shipment && <>
         {chat && <div className="detail-actions">
           <span className="pill" data-tone={tone(chat)}>{ownership(chat)}</span>
-          <a href={`/chat/${chat.id}`} target="_blank" rel="noreferrer">Open customer chat ↗</a>
-          {(chat.status === 'stopping' || (chat.status === 'writing' && !chat.human_takeover && !closed)) &&
+          <a href={shipment.customer_chat_url || `/chat/${chat.id}`} target="_blank" rel="noreferrer">Open customer chat ↗</a>
+          {shipment.can_operate && (chat.status === 'stopping' || (chat.status === 'writing' && !chat.human_takeover && !closed)) &&
             <button className="primary" disabled={!!pending} onClick={() => perform('retry-write', {})}>
               {pending === 'retry-write' ? 'Retrying…' : 'Retry TMS write'}
             </button>}
-          {!closed && !chat.automatic_outreach && !chat.human_takeover && chat.status !== 'writing' && chat.status !== 'ops' &&
+          {shipment.can_operate && !closed && !chat.automatic_outreach && !chat.human_takeover && chat.status !== 'writing' && chat.status !== 'ops' &&
             <button className="primary" disabled={!!pending} onClick={() => perform('remind', {})}>
               {pending === 'remind' ? 'Sending…' : chat.reminder_sent ? 'Escalate to Ops' : 'Send reminder'}
             </button>}
-          {!closed && <button className="primary takeover" disabled={!!pending}
+          {shipment.can_operate && !closed && <button className="primary takeover" disabled={!!pending}
             onClick={() => perform('takeover', { human_takeover: !chat.human_takeover })}>
             {chat.human_takeover ? 'Hand Back to AI' : 'Take Over'}
           </button>}
@@ -213,7 +216,7 @@ function ShipmentDetail({ awb, onClose, refreshList }) {
           <section className="transcript-panel">
             <h3>Ops transcript · personal details masked</h3>
             <MessageList messages={shipment.messages} />
-            {chat?.human_takeover && !closed && <Composer key={chat.id} onSend={text => perform('reply', { text })}
+            {shipment.can_operate && chat?.human_takeover && !closed && <Composer key={chat.id} onSend={text => perform('reply', { text })}
               busy={pending === 'reply'} disabled={pending === 'takeover'} placeholder="Write a reply as Ops" button="Send" />}
           </section>
           <section className="timeline-panel">
@@ -237,6 +240,22 @@ function ShipmentDetail({ awb, onClose, refreshList }) {
 function OpsConsole() {
   const metrics = usePolling('/api/ops/metrics')
   const shipments = usePolling('/api/ops/shipments')
+  const [unlocked, setUnlocked] = useState(false)
+  const [loginError, setLoginError] = useState('')
+  async function unlock(event) {
+    event.preventDefault()
+    const input = event.currentTarget.elements.accessKey
+    const key = input.value
+    try {
+      await api('/api/ops/operator', { accessKey: key })
+      operatorKey = key
+      input.value = ''
+      setUnlocked(true)
+      setLoginError('')
+    } catch (error) {
+      setLoginError(error.message)
+    }
+  }
   const awbInput = useRef(null)
   const [awbSearch, setAwbSearch] = useState('')
   const [filters, setFilters] = useState({})
@@ -266,6 +285,13 @@ function OpsConsole() {
           <h1>Ops Console</h1>
           <p>Follow failed deliveries and step in when a customer needs a person.</p>
         </div>
+        {unlocked
+          ? <button onClick={() => { operatorKey = ''; setUnlocked(false) }}>Lock operator controls</button>
+          : <form onSubmit={unlock}>
+              <input type="password" name="accessKey" aria-label="Operator access key" placeholder="Operator access key" required />
+              <button type="submit">Unlock operator controls</button>
+              {loginError && <span role="alert">{loginError}</span>}
+            </form>}
         <section className="kpis grid" aria-label="Pilot metrics">
           {kpis.map(([key, title, format]) => {
             const value = metrics.data?.[key]
@@ -337,7 +363,7 @@ function OpsConsole() {
                 : shipments.error ? 'Shipment data is unavailable.' : 'Loading shipments…'}</p>}
             </div>
           </section>
-          {selected && <ShipmentDetail key={selected} awb={selected} onClose={() => setSelected(null)}
+          {selected && <ShipmentDetail key={selected + unlocked} awb={selected} onClose={() => setSelected(null)}
             refreshList={() => { shipments.refresh(); metrics.refresh() }} />}
         </div>
       </main>
@@ -384,6 +410,7 @@ function CustomerChat({ conversationId }) {
           <p className="chat-closed" role="status">We received your confirmation. Your delivery change is pending.</p>}
         {data.messaging_closed && data.conversation.status !== 'opted_out'
           ? <p className="chat-closed">This conversation is closed.</p>
+          : !data.can_send ? <p className="chat-closed">Open your private customer link to reply.</p>
           : <Composer onSend={send} busy={busy} placeholder="Type a message" button="Send" />}
       </> : !chat.error && <p className="empty">Loading conversation…</p>}
     </main>

@@ -6,6 +6,7 @@
 GET {{baseUrl}}/health HTTP/1.1
 
 ### Start a conversation
+# @name startConv
 POST {{baseUrl}}/api/eval/conversations HTTP/1.1
 Content-Type: {{contentType}}
 
@@ -15,7 +16,7 @@ Content-Type: {{contentType}}
 }
 
 ### Send a Customer Message
-POST {{baseUrl}}/api/eval/conversations/1/messages HTTP/1.1
+POST {{baseUrl}}/api/eval/conversations/{{startConv.response.body.$.conversation_id}}/messages HTTP/1.1
 Content-Type: {{contentType}}
 
 {
@@ -23,7 +24,7 @@ Content-Type: {{contentType}}
 }
 
 ### Confirm it
-POST {{baseUrl}}/api/eval/conversations/1/messages HTTP/1.1
+POST {{baseUrl}}/api/eval/conversations/{{startConv.response.body.$.conversation_id}}/messages HTTP/1.1
 Content-Type: {{contentType}}
 
 {

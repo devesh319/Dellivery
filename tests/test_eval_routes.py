@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from backend.agent.prompts import OPENERS, REPLIES, localized
 from backend.config import Settings
 from backend.main import create_app
-from backend.models import Conversation, Message, Shipment, TimelineEvent
+from backend.models import Conversation, EvalSession, Message, Shipment, TimelineEvent
 from backend.tms import client as tms
 
 BASE_URL = "https://tms.test"
@@ -64,12 +64,14 @@ def test_start_json_contract_and_persisted_outreach(settings, respx_mock):
         opener = localized(OPENERS["ADDRESS_ISSUE"], "hi")
         assert response.json() == {"conversation_id": chat_id, "messages": [{"text": opener}]}
         with Session(app.state.db_engine) as db:
-            chat = db.get(Conversation, chat_id)
+            chat = db.scalar(select(Conversation).join(EvalSession).where(EvalSession.handle == chat_id))
             assert (chat.ndr_id, chat.language, chat.city) == ("N1", "hi", "Pune")
             assert db.scalars(select(Shipment.awb)).all() == ["TARGET"]
             assert db.scalars(select(Message.text)).all() == [opener]
             event = db.scalars(select(TimelineEvent).filter_by(event_type="OUTREACH_SENT")).one()
-            assert (event.shipment_id, event.conversation_id) == (chat.shipment_id, chat_id)
+            assert (event.shipment_id, event.conversation_id) == (chat.shipment_id, chat.id)
+        assert chat.id != chat_id
+        assert client.post(f"{START}/{chat.id}/messages", json={"text": "STOP"}).status_code == 404
         assert client.post(f"{START}/999/messages", json={"text": "STOP"}).status_code == 404
         bad_request = client.post(START, json={"tms_api_key": key})
         assert bad_request.status_code == 422
@@ -107,7 +109,8 @@ async def test_confirmed_address_write_completes_before_reply(settings, respx_mo
         response = await client.post(url, json={"text": "Flat 2, near Park, pincode 411021"})
         expect = localized(REPLIES["confirm_address"], "hi").format(details="Flat 2, Park, Pune, 411021")
         assert response.json() == {"messages": [{"text": expect}]}
-        history = f"/api/chat/conversations/{chat_id}"
+        internal_id = int(created.headers["Customer-Chat-URL"].split("/chat/")[1].split("#")[0])
+        history = f"/api/chat/conversations/{internal_id}"
         transcript = (await client.get(history)).json()["messages"]
         assert [m["text"] for m in transcript[-2:]] == ["Flat 2, near Park, pincode 411021", expect]
         assert "Flat 2" not in (await client.get("/api/ops/shipments/TARGET")).text
@@ -116,7 +119,7 @@ async def test_confirmed_address_write_completes_before_reply(settings, respx_mo
         assert public[-2]["text"] == "address [REDACTED]"
         assert "[address]" in public[-1]["text"]
         customer_url = created.headers["Customer-Chat-URL"]
-        assert customer_url.startswith(f"http://test/chat/{chat_id}#access=")
+        assert customer_url.startswith(f"http://test/chat/{internal_id}#access=")
         headers = {"X-Customer-Chat-Token": customer_url.split("#access=")[1]}
         private = (await client.get(history, headers=headers)).json()["messages"]
         assert [m["text"] for m in private[-2:]] == ["Flat 2, near Park, pincode 411021", expect]
@@ -139,9 +142,9 @@ async def test_confirmed_address_write_completes_before_reply(settings, respx_mo
         assert response.json() == {"messages": [{"text": localized(REPLIES["done"], "hi")}]}
         assert address.call_count == 1
         with Session(app.state.db_engine) as db:
-            assert db.get(Conversation, chat_id).status == "resolved"
+            assert db.get(Conversation, internal_id).status == "resolved"
             assert db.scalars(select(TimelineEvent).filter_by(
-                conversation_id=chat_id, event_type="write:address:success")).one()
+                conversation_id=internal_id, event_type="write:address:success")).one()
         assert (await client.post(url, json={"text": "Yes"})).json() == {"messages": []}
 
 
@@ -164,7 +167,10 @@ def test_ops_retries_only_the_confirmed_reattempt_after_tms_500(settings, respx_
         created = client.post(START, json={"awb": "TARGET", "tms_api_key": key})
         chat_id = created.json()["conversation_id"]
         url = f"{START}/{chat_id}/messages"
-        retry_url = f"/api/ops/conversations/{chat_id}/retry-write"
+        internal_id = client.get("/api/ops/shipments/TARGET").json()["latest_conversation"]["id"]
+        settings.ops_access_key = SecretStr(uuid4().hex)
+        client.headers["Authorization"] = f"Bearer {settings.ops_access_key.get_secret_value()}"
+        retry_url = f"/api/ops/conversations/{internal_id}/retry-write"
         assert client.post(url, json={"text": f"{day} evening"}).status_code == 200
         assert client.post(retry_url).status_code == 204
         assert not write.called
@@ -205,7 +211,7 @@ def test_eval_inbound_after_stop(settings, respx_mock):
         url = f"{START}/{chat_id}/messages"
         assert len(client.post(url, json={"text": "मैसेज भेजना बंद करो ?"}).json()["messages"]) == 1
         assert client.post(url, json={"text": "Hello?"}).json() == {"messages": []}
-        transcript = client.get(f"/api/chat/conversations/{chat_id}").json()["messages"]
+        transcript = client.get("/api/ops/shipments/TARGET").json()["messages"]
         assert [m["role"] for m in transcript] == ["agent", "customer", "agent", "customer"]
         assert transcript[-1]["text"] == "Hello?"
         assert write.call_count == 1

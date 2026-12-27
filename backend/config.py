@@ -8,6 +8,7 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./dellivery.db"
     tms_base_url: str = ""
     tms_api_key: SecretStr = SecretStr("")
+    ops_access_key: SecretStr = SecretStr("")
     enable_eval_hooks: bool = False
     enable_ndr_worker: bool = False
     ndr_poll_interval_seconds: float = Field(default=120, gt=0)
