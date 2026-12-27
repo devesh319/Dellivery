@@ -9,6 +9,10 @@ class Settings(BaseSettings):
     tms_base_url: str = ""
     tms_api_key: SecretStr = SecretStr("")
     enable_eval_hooks: bool = False
+    enable_ndr_worker: bool = False
+    ndr_poll_interval_seconds: float = Field(default=120, gt=0)
+    no_reply_reminder_seconds: int = Field(default=900, gt=0)
+    no_reply_handoff_seconds: int = Field(default=900, gt=0)
 
     openai_api_key: SecretStr = SecretStr("")
     extraction_model: str = "gpt-4o-mini"

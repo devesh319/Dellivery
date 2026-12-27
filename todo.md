@@ -40,3 +40,10 @@ The production frontend build and all 60 pytest tests passed. A browser smoke te
 - [x] Write clear `README.md` with setup, architecture, eval results, and demo instructions.
 
 The frontend production build and all 63 pytest tests passed. Both eval hooks returned HTTP 200 against the live TMS sandbox, and a confirmed re-attempt on a synthetic NDR completed synchronously. Docker image verification was blocked by the unavailable local daemon.
+
+## Phase 7: Unattended NDR workflow
+- [x] Poll the configured tenant at startup with the shared TMS quota, storing the failed-attempt time and one opener per NDR.
+- [x] Persist and resume reminder and handoff deadlines, cancelling on customer reply or Ops takeover.
+- [x] Verify unattended outreach, restart deduplication, and continued-silence handoff in pytest.
+
+The full pytest suite passed 105 tests, and the frontend production build passed.

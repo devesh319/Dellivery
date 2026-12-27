@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -6,11 +7,14 @@ from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
+from backend.agent.orchestrator import Orchestrator
 from backend.api.chat_routes import router as chat_router
 from backend.api.eval_routes import router as eval_router
 from backend.api.ops_routes import router as ops_router
 from backend.config import Settings
 from backend.db import create_database_engine, initialize_database
+from backend.outreach import poll_open_ndrs, watch_reminders
+from backend.tms.client import TMSClient
 
 FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 
@@ -24,7 +28,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             await run_in_threadpool(initialize_database, engine)
             app.state.db_engine = engine
-            yield
+            if settings.enable_ndr_worker:
+                async with TMSClient(settings) as tms, asyncio.TaskGroup() as tasks:
+                    agent = Orchestrator(engine, tms, settings=settings)
+                    poller = tasks.create_task(poll_open_ndrs(agent))
+                    reminders = tasks.create_task(watch_reminders(agent))
+                    try:
+                        yield
+                    finally:
+                        poller.cancel()
+                        reminders.cancel()
+            else:
+                yield
         finally:
             await run_in_threadpool(engine.dispose)
 

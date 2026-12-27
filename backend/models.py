@@ -34,6 +34,9 @@ class Conversation(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     ndr_id: Mapped[str | None] = mapped_column(String(128))
+    attempted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    automatic_outreach: Mapped[bool] = mapped_column(Boolean, server_default=false())
+    reminder_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # The sandbox credential belongs to this eval conversation and is never returned.
     eval_tms_api_key: Mapped[str | None] = mapped_column(Text)
     # Operational draft for the confirmed TMS payload. Never include in logs or prompts.

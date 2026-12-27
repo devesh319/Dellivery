@@ -65,7 +65,8 @@ async def start_conversation(body: StartRequest, request: Request, response: Res
             async for page in tms.ndr_pages(awb=body.awb):
                 event = next((row for row in page if row.awb == body.awb and row.status != "closed"), None)
                 if event is not None:
-                    chat_id, messages = await Orchestrator(engine, tms, settings=settings).start_eval(
+                    chat_id, messages = await Orchestrator(
+                        engine, tms, settings=request.app.state.settings).start_eval(
                         event, body.tms_api_key.get_secret_value())
                     token = customer_chat_token(body.tms_api_key.get_secret_value(), chat_id)
                     response.headers["Customer-Chat-URL"] = f"{request.base_url}chat/{chat_id}#access={token}"

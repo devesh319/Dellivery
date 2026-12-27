@@ -20,8 +20,8 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the system diagram, data model, safet
 | Requirement | Feature | Status | Notes |
 | --- | --- | --- | --- |
 | **M1** | Discovery note (`docs/discovery.md`, ≤2 pages) | Done | Users, current process, metrics, constraints, scope/non-scope, risks. |
-| **M2** | Resilient TMS client | Done | 29 RPM per-key limiter, `Retry-After`, exponential backoff + jitter, 50/page pagination, deterministic `Idempotency-Key`. `poll_ndr()` is one-pass (no background scheduler yet). |
-| **M3** | Multilingual conversation agent | Done | 5 reason openers × 4 languages (EN/HI/Hinglish/TA), structured extraction, confirmation gate, pincode check, abuse/discount handlers, 1-reminder cap (manual Ops trigger via `/remind`; no automatic timer yet). |
+| **M2** | Resilient TMS client | Done | 29 RPM per-key limiter, `Retry-After`, exponential backoff + jitter, 50/page pagination, deterministic `Idempotency-Key`, and an automatic open-feed worker. |
+| **M3** | Multilingual conversation agent | Done | 5 reason openers × 4 languages, structured extraction, confirmation, pincode checks, and an automatic reminder and handoff for silent customers on worker-started chats. |
 | **M4** | TMS write-back & event timeline | Done | Durable `writing`/`stopping` states, synchronous eval writes, HTTP status logging, Ops retry endpoint for failed writes. |
 | **M5** | Ops Console (`/ops`) & chat simulator (`/chat/:id`) | Done | 6 KPIs (incl. ₹ cost/rescue), filters, masked transcript, timeline, human takeover, manual reply, handback, 4s polling. |
 | **M6** | Safety (PII masking, policy, STOP opt-out) | Done | LLM payload masking, `httpx` URL redaction, SQL parameter hiding, no refund/discount promises, durable STOP opt-out across sibling conversations. |
@@ -33,7 +33,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the system diagram, data model, safet
 
 ## Architecture Summary
 
-1. The TMS client polls open Non-Delivery Reports (NDRs) in pages of 50. `TMSClient.poll_ndr` is a one-pass import for a scheduler; the eval start hook looks up a single AWB in the paginated feed.
+1. With `ENABLE_NDR_WORKER=true`, FastAPI polls the configured sandbox tenant in pages of 50 and opens one simulator chat per NDR. The eval start hook independently looks up a single AWB in the paginated feed.
 2. The orchestrator opens a conversation from the shipment’s NDR reason and language. Customer turns enter through `/chat/:id` or `/api/eval/*`. The agent masks personal data before model-based intent extraction, validates the requested action, and asks the customer to confirm.
 3. The TMS client checks address serviceability and sends confirmed updates with deterministic idempotency keys (`{ndr_id}:{action}`), staying below 30 requests/min/key with retries and backoff.
 4. FastAPI serves the API and the React frontend (`/` → `/ops`, `/chat/<id>`), polling every four seconds.
@@ -59,6 +59,9 @@ Open `http://localhost:8000` (redirects to `/ops`). For PostgreSQL, install the 
 | `OPENAI_API_KEY`, `EXTRACTION_MODEL` | Model credentials and model name. Defaults to `gpt-4o-mini`. |
 | `INPUT_INR_PER_MILLION`, `OUTPUT_INR_PER_MILLION` | Estimated token prices in INR. Defaults are 13 and 52. |
 | `ENABLE_EVAL_HOOKS` | Set to `true` before starting FastAPI to enable the eval routes. Defaults to `false`. |
+| `ENABLE_NDR_WORKER` | Enable automatic polling and no-reply processing for the configured sandbox tenant. Defaults to `false` locally and is enabled in the Render blueprint. |
+| `NDR_POLL_INTERVAL_SECONDS` | Wait after each open-feed scan. Defaults to 120. |
+| `NO_REPLY_REMINDER_SECONDS`, `NO_REPLY_HANDOFF_SECONDS` | Silence before the reminder and additional silence after it. Each defaults to 900 seconds. |
 
 ## Container Deployment
 
@@ -92,6 +95,8 @@ uv run python eval/run_eval.py --live-model
 ```
 
 ## Demo Walkthrough
+
+For an unattended demo, enable the worker and create a synthetic NDR in its sandbox tenant. Find the AWB in `/ops` and open its customer simulator from the shipment detail. The opener is already in the simulator transcript. Use short reminder intervals in a dedicated demo environment to show the single reminder and subsequent Ops handoff. Keep one application process per tenant key and use a persistent database to retain conversations and timers across restarts. On Render free tier, processing pauses while the service sleeps.
 
 1. Start a conversation via `POST /api/eval/conversations` with a test AWB and tenant key. Open `/chat/<conversation_id>` (use the `Customer-Chat-URL` header for unredacted address read-back) and locate the AWB in `/ops`.
 2. Ask for another attempt 1–3 days ahead in IST (excluding Sundays) with `morning`, `afternoon`, or `evening`. Confirm the proposed details in a separate message and verify the write event in the Ops timeline.

@@ -60,6 +60,8 @@ class ConversationState(BaseModel):
     language: str
     human_takeover: bool
     reminder_sent: bool = False
+    automatic_outreach: bool = False
+    attempted_at: Timestamp | None = None
     created_at: Timestamp
 
 

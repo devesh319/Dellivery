@@ -151,6 +151,7 @@ function timelineLabel(event) {
 }
 
 function ShipmentDetail({ awb, onClose, refreshList }) {
+  const panel = useRef(null)
   const detail = usePolling(`/api/ops/shipments/${encodeURIComponent(awb)}`)
   const [actionError, setActionError] = useState('')
   const [pending, setPending] = useState('')
@@ -158,6 +159,10 @@ function ShipmentDetail({ awb, onClose, refreshList }) {
   const chat = shipment?.latest_conversation
   const closed = chat && (closedStatuses.includes(chat.status) ||
     shipment.conversations.some(item => ['stopping', 'opted_out'].includes(item.status)))
+
+  useEffect(() => {
+    panel.current.scrollIntoView({ block: 'nearest' })
+  }, [])
 
   async function perform(action, body) {
     setPending(action)
@@ -176,11 +181,12 @@ function ShipmentDetail({ awb, onClose, refreshList }) {
   }
 
   return (
-    <aside className="detail" aria-label="Shipment details">
+    <aside className="detail" ref={panel} aria-label="Shipment details">
       <header className="detail-header">
         <div>
           <h2>{awb}</h2>
           {shipment && <p>{[shipment.brand, label(shipment.reason_code), label(shipment.status)].filter(Boolean).join(' · ')}</p>}
+          {chat?.attempted_at && <p>Failed attempt {dateTime.format(new Date(chat.attempted_at))}</p>}
         </div>
         <button className="close" type="button" onClick={onClose} aria-label="Close shipment details">×</button>
       </header>
@@ -194,7 +200,7 @@ function ShipmentDetail({ awb, onClose, refreshList }) {
             <button className="primary" disabled={!!pending} onClick={() => perform('retry-write', {})}>
               {pending === 'retry-write' ? 'Retrying…' : 'Retry TMS write'}
             </button>}
-          {!closed && !chat.human_takeover && chat.status !== 'writing' && chat.status !== 'ops' &&
+          {!closed && !chat.automatic_outreach && !chat.human_takeover && chat.status !== 'writing' && chat.status !== 'ops' &&
             <button className="primary" disabled={!!pending} onClick={() => perform('remind', {})}>
               {pending === 'remind' ? 'Sending…' : chat.reminder_sent ? 'Escalate to Ops' : 'Send reminder'}
             </button>}
@@ -231,11 +237,21 @@ function ShipmentDetail({ awb, onClose, refreshList }) {
 function OpsConsole() {
   const metrics = usePolling('/api/ops/metrics')
   const shipments = usePolling('/api/ops/shipments')
+  const awbInput = useRef(null)
+  const [awbSearch, setAwbSearch] = useState('')
   const [filters, setFilters] = useState({})
   const [selected, setSelected] = useState(null)
+  const awbQuery = awbSearch.trim().toLowerCase()
+  const hasFilters = Object.values(filters).some(Boolean)
   const rows = shipments.data ?? []
-  const visible = rows.filter(row => filterFields.every(([field]) => !filters[field] || filterValue(row, field) === filters[field]))
+  const visible = rows.filter(row => row.awb.toLowerCase().includes(awbQuery) &&
+    filterFields.every(([field]) => !filters[field] || filterValue(row, field) === filters[field]))
   const error = metrics.error || shipments.error
+
+  function updateAwbSearch(value) {
+    setAwbSearch(value)
+    if (selected && !selected.toLowerCase().includes(value.trim().toLowerCase())) setSelected(null)
+  }
 
   return (
     <>
@@ -265,7 +281,20 @@ function OpsConsole() {
           <section className="shipments" aria-labelledby="shipments-heading">
             <div className="section-heading">
               <h2 id="shipments-heading">Shipments</h2>
-              {shipments.data && <span>{visible.length} of {rows.length}</span>}
+              {shipments.data && <span className="shipment-count" role="status" aria-label="Matching shipments">
+                {number.format(visible.length)} of {number.format(rows.length)}
+              </span>}
+              <div className="awb-search" role="search" aria-label="Shipments">
+                <input ref={awbInput} type="search" aria-label="Search by AWB" placeholder="Search by AWB" value={awbSearch}
+                  autoComplete="off" spellCheck={false} onChange={event => updateAwbSearch(event.target.value)}
+                  onKeyDown={event => {
+                    if (event.key === 'Escape' && awbSearch) updateAwbSearch('')
+                  }} />
+                {awbSearch && <button className="awb-clear" type="button" aria-label="Clear AWB search" onClick={() => {
+                  updateAwbSearch('')
+                  awbInput.current.focus()
+                }}><span aria-hidden="true">×</span></button>}
+              </div>
             </div>
             <div className="filters flex flex-wrap">
               {filterFields.map(([field, title]) => {
@@ -281,7 +310,7 @@ function OpsConsole() {
                   </label>
                 )
               })}
-              {Object.values(filters).some(Boolean) && <button className="reset" onClick={() => setFilters({})}>Clear filters</button>}
+              {hasFilters && <button className="reset" onClick={() => setFilters({})}>Clear filters</button>}
             </div>
             <div className="table-scroll">
               <table>
@@ -303,7 +332,8 @@ function OpsConsole() {
                 </tbody>
               </table>
               {!visible.length && <p className="empty">{shipments.data
-                ? rows.length ? 'No shipments match these filters.' : 'No shipments have been imported yet.'
+                ? awbQuery ? `No shipments match this AWB${hasFilters ? ' with the current filters' : ''}.`
+                  : rows.length ? 'No shipments match these filters.' : 'No shipments have been imported yet.'
                 : shipments.error ? 'Shipment data is unavailable.' : 'Loading shipments…'}</p>}
             </div>
           </section>

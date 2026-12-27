@@ -40,6 +40,7 @@ class NDREvent(BaseModel):
     reason_code: str = Field(min_length=1)
     status: NDRStatus | None = None
     ndr_id: str | None = Field(default=None, validation_alias=AliasChoices("ndr_id", "id"))
+    attempted_at: datetime | None = None
     language: str | None = None
     city: str | None = None
     customer: NDRCustomer | None = None

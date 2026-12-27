@@ -1,6 +1,6 @@
 """Phase 3 service entry points. Each method returns customer-visible messages."""
 
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Callable
 from zoneinfo import ZoneInfo
@@ -108,18 +108,29 @@ class Orchestrator:
             return self._start(db, shipment, ndr_id, language, city)
 
     async def start_eval(self, event: NDREvent, key: str) -> tuple[int, list[str]]:
+        return await self._start_from_feed(event, eval_key=key)
+
+    async def start_outreach(self, event: NDREvent) -> tuple[int, list[str]]:
+        return await self._start_from_feed(event, automatic=True)
+
+    async def _start_from_feed(self, event: NDREvent, *, eval_key: str | None = None,
+                               automatic: bool = False) -> tuple[int, list[str]]:
         if not event.ndr_id or not event.ndr_id.strip():
             raise ValueError("An NDR ID is required")
         async with write_transaction(self.engine) as db:
             stmt = shipment_upsert(self.engine.dialect.name).values(
                 awb=event.awb, brand=event.brand, reason_code=event.reason_code, status=event.status or "open")
             shipment_id = db.scalar(stmt.returning(Shipment.id))
-            if self.engine.dialect.name != "sqlite":
-                db.execute(select(Shipment.id).where(Shipment.id == shipment_id).with_for_update())
-            other_tenant = db.scalar(select(Conversation.id).where(
+            # The upsert locks the shipment, including when eval and polling start it together.
+            configured_key = self.settings.tms_api_key.get_secret_value()
+            tenant_key = configured_key if automatic else eval_key
+            chats = select(Conversation.id).where(
                 Conversation.shipment_id == shipment_id,
-                Conversation.eval_tms_api_key.is_distinct_from(key),
-            ).limit(1))
+                Conversation.eval_tms_api_key.is_distinct_from(tenant_key),
+            )
+            if automatic or (configured_key and tenant_key == configured_key):
+                chats = chats.where(Conversation.eval_tms_api_key.is_not(None))
+            other_tenant = db.scalar(chats.limit(1))
             if other_tenant is not None:
                 raise PermissionError("Shipment already belongs to another eval credential")
             shipment = db.get(Shipment, shipment_id)
@@ -127,15 +138,27 @@ class Orchestrator:
             address_city = event.address.city if event.address else None
             return self._start(db, shipment, event.ndr_id, event.language or preferred_language or "en",
                                event.city or address_city,
-                               eval_key=key)
+                               eval_key=eval_key, attempted_at=event.attempted_at,
+                               automatic=automatic)
 
     def _start(self, db: Session, shipment: Shipment, ndr_id: str, language: str,
-               city: str | None, *, eval_key: str | None = None) -> tuple[int, list[str]]:
+               city: str | None, *, eval_key: str | None = None,
+               attempted_at: datetime | None = None, automatic: bool = False) -> tuple[int, list[str]]:
+        if attempted_at is not None:
+            attempted_at = (attempted_at.replace(tzinfo=UTC) if attempted_at.tzinfo is None
+                            else attempted_at.astimezone(UTC))
         existing = _suppression(db, shipment.id) or db.scalar(select(Conversation).where(
             Conversation.shipment_id == shipment.id, Conversation.ndr_id == ndr_id))
         if existing:
-            if eval_key is not None:
+            if existing.ndr_id == ndr_id and attempted_at is not None and existing.attempted_at is None:
+                existing.attempted_at = attempted_at
+            if eval_key is not None and existing.eval_tms_api_key is None:
                 existing.eval_tms_api_key = eval_key
+                if existing.automatic_outreach and existing.status == "open":
+                    opener = db.scalar(select(Message.text).where(
+                        Message.conversation_id == existing.id, Message.role == "agent"
+                    ).order_by(Message.id).limit(1))
+                    return existing.id, [opener] if opener else []
             return existing.id, []
         brand = brand_policy(shipment.brand)
         variants = OPENERS.get(shipment.reason_code, REPLIES["redirect"])
@@ -144,32 +167,49 @@ class Orchestrator:
             offered = OPENER_ACTIONS.get(shipment.reason_code, ALL_ACTIONS)
             if not offered.issubset(brand.allowed_actions):
                 variants = REPLIES["ask_delivery"]
+        due_at = (datetime.now(UTC) + timedelta(seconds=self.settings.no_reply_reminder_seconds)
+                  if automatic else None)
         chat = Conversation(shipment_id=shipment.id, ndr_id=ndr_id, language=language, city=city,
-                            eval_tms_api_key=eval_key)
+                            eval_tms_api_key=eval_key, attempted_at=attempted_at,
+                            automatic_outreach=automatic, reminder_due_at=due_at)
         db.add(chat)
         db.flush()
         opener = localized(variants, language)
         db.add(Message(conversation_id=chat.id, role="agent", text=opener))
         _event(db, chat, "state:created->open")
         _event(db, chat, "reply:opener")
-        if eval_key is not None:
+        if eval_key is not None or automatic:
             _event(db, chat, "OUTREACH_SENT")
         return chat.id, [opener]
 
-    async def no_reply(self, chat_id: int) -> list[str]:
+    async def no_reply(self, chat_id: int, *, now: datetime | None = None) -> list[str]:
         async with write_transaction(self.engine, chat_id=chat_id) as db:
             chat = db.get(Conversation, chat_id)
             if chat is None:
                 raise LookupError("Unknown conversation")
+            if chat.automatic_outreach:
+                due_at = chat.reminder_due_at
+                if now is None or due_at is None:
+                    return []
+                if due_at.tzinfo is None:  # SQLite stores the UTC timestamp without its offset.
+                    due_at = due_at.replace(tzinfo=UTC)
+                if due_at > now:
+                    return []
+            elif now is not None:
+                return []
             if (_suppression(db, chat.shipment_id) or chat.status in rules.TERMINAL
                     or chat.status == "writing" or chat.human_takeover):
+                chat.reminder_due_at = None
                 return []
             if chat.reminder_sent:
+                chat.reminder_due_at = None
                 chat.draft = None
                 _transition(db, chat, "ops")
                 _event(db, chat, "handoff:no_reply")
                 return []
             chat.reminder_sent = True
+            if now is not None:
+                chat.reminder_due_at = now + timedelta(seconds=self.settings.no_reply_handoff_seconds)
             return _reply(db, chat, "reminder")
 
     async def set_takeover(self, chat_id: int, enabled: bool | None) -> bool:
@@ -183,6 +223,8 @@ class Orchestrator:
             if chat.status in {"resolved", "abuse_closed"} or _suppression(db, chat.shipment_id):
                 raise PermissionError("Conversation is closed")
             chat.human_takeover = target
+            if target:
+                chat.reminder_due_at = None
             if target and chat.status in {"collecting", "confirming"}:
                 # A later 'yes' must not authorize a proposal made before the human took over.
                 chat.draft = None
@@ -213,6 +255,7 @@ class Orchestrator:
             if chat is None:
                 raise LookupError("Unknown conversation")
             shipment_id = chat.shipment_id
+            chat.reminder_due_at = None
             stopped = _suppression(db, shipment_id)
             if stopped:
                 if stopped.status == "opted_out":
