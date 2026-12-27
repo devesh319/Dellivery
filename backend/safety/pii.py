@@ -13,7 +13,7 @@ def normalized(text: str) -> str:
 _OPT_OUT = re.compile(
     r"^(?:please\s+)?stop(?:\s+please)?[.!।,\s]*$|\b(?:unsubscribe|opt[ -]?out)\b"
     r"|\b(?:stop\s+(?:(?:all|these|delivery)\s+)?(?:messages?|texts?|messaging|texting|contacting)|stop sending (?:me )?(?:messages?|texts?)|(?:do not|don't|dont|never)\s+"
-    r"(?:message|text|contact)|(?:do not|don't|dont) send (?:me )?(?:any )?(?:messages?|texts?)|(?:messages?|texts?)\s+band\s+karo|bhejna\s+band\s+karo|"
+    r"(?:message|text|contact)|(?:do not|don't|dont) send (?:me )?(?:any )?(?:messages?|texts?)|(?:messages?|texts?)\s+(?:send\s+)?band\s+karo|bhejna\s+band\s+karo|"
     r"(?:message|msg)\s+mat\s+(?:bhejo|karo))\b"
     r"|\bno more (?:messages|texts)\b|\bstop bhejna\b"
     r"|(?:message|msg) mat bhejna|(?:मैसेज|संदेश) (?:न करें|मत करना)"

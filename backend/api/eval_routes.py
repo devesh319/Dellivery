@@ -3,7 +3,7 @@
 from typing import Annotated
 
 import httpx
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, SecretStr, StringConstraints
@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from backend.agent.orchestrator import Orchestrator, PendingTMSWrite
+from backend.api.transcript_session import customer_chat_token, transcript_owner
 from backend.models import Conversation
 from backend.tms.client import TMSClient
 
@@ -56,7 +57,7 @@ def _stored_key(engine, conversation_id: int) -> str | None:
 
 
 @router.post("/conversations")
-async def start_conversation(body: StartRequest, request: Request) -> Started:
+async def start_conversation(body: StartRequest, request: Request, response: Response) -> Started:
     engine = request.app.state.db_engine
     settings = request.app.state.settings.model_copy(update={"tms_api_key": body.tms_api_key})
     try:
@@ -66,6 +67,9 @@ async def start_conversation(body: StartRequest, request: Request) -> Started:
                 if event is not None:
                     chat_id, messages = await Orchestrator(engine, tms, settings=settings).start_eval(
                         event, body.tms_api_key.get_secret_value())
+                    token = customer_chat_token(body.tms_api_key.get_secret_value(), chat_id)
+                    response.headers["Customer-Chat-URL"] = f"{request.base_url}chat/{chat_id}#access={token}"
+                    response.headers["Cache-Control"] = "no-store"
                     return Started(conversation_id=chat_id, messages=[EvalMessage(text=m) for m in messages])
     except httpx.HTTPStatusError as exc:
         status = exc.response.status_code
@@ -81,7 +85,7 @@ async def start_conversation(body: StartRequest, request: Request) -> Started:
 
 
 @router.post("/conversations/{conversation_id}/messages")
-async def post_message(conversation_id: int, body: EvalMessage, request: Request) -> Replies:
+async def post_message(conversation_id: int, body: EvalMessage, request: Request, response: Response) -> Replies:
     engine = request.app.state.db_engine
     key = await run_in_threadpool(_stored_key, engine, conversation_id)
     if key is None:
@@ -89,7 +93,9 @@ async def post_message(conversation_id: int, body: EvalMessage, request: Request
     settings = request.app.state.settings.model_copy(update={"tms_api_key": SecretStr(key)})
     try:
         async with TMSClient(settings) as tms:
-            messages = await Orchestrator(engine, tms, settings=settings).receive(conversation_id, body.text)
+            response.headers["Cache-Control"] = "no-store"
+            agent = Orchestrator(engine, tms, settings=settings, transcript_owner=transcript_owner(request, response))
+            messages = await agent.receive(conversation_id, body.text)
     except LookupError:
         raise HTTPException(404, "Eval conversation not found") from None
     except PendingTMSWrite:

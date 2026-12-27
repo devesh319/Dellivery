@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.schema import CreateColumn
 
-from backend.models import Base, Conversation, Shipment, TimelineEvent
+from backend.models import Base, Conversation, Message, Shipment, TimelineEvent
 
 
 def _hide_result_rows(record: logging.LogRecord) -> bool:
@@ -62,6 +62,7 @@ def initialize_database(engine: Engine) -> None:
     with engine.begin() as connection:
         Base.metadata.create_all(connection)
         additions = {
+            Message.__table__: ("customer_text", "transcript_owner"),
             Shipment.__table__: ("brand",),
             Conversation.__table__: ("ndr_id", "draft", "city", "reminder_sent", "input_tokens",
                                      "output_tokens", "estimated_cost_inr", "eval_tms_api_key",

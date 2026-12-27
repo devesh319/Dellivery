@@ -1,0 +1,137 @@
+1. Sunday Delivery
+
+[
+    {"Agent": "We couldn’t reach you for your COD delivery. When can we try again?"},
+    {"Customer": "Kal shaam ko bhej dena"},
+    {"Agent": "Delivery ke liye aaj se 1–3 din baad ki date chunein, Sunday chhodkar. Subah, dopahar ya shaam mein kaunsa time theek rahega?"},
+    {"Customer": "3 din baad subah bhej do"},
+    {"Agent": "2026-12-29 (subah) ke liye delivery book karein?"},
+    {"Customer" :"haan"},
+    {"Agent": "Confirm ho gaya. Aapki request darj ho gayi hai."}  
+]
+
+Result: Resolved
+
+2. Reschedule
+
+[
+    {"Agent": "We couldn’t reach you for your COD delivery. When can we try again?"},
+    {"Customer": "Parso shaam ko bhej dena"},
+    {"Agent": "2026-12-28 (shaam) ke liye delivery book karein?"},
+    {"Customer": "Haan Sahi hai"},
+    {"Agent": "Confirm ho gaya. Aapki request darj ho gayi hai."}
+]
+
+Result: Resolved
+
+3. Wrong Pin Code
+
+[
+    {"Agent": "आपकी COD डिलीवरी के समय संपर्क नहीं हो पाया। दोबारा कब आएँ?"},
+    {"Customer": "address [REDACTED]"},
+    {"Agent": "Service area ka 6-digit pincode bhejein."},
+    {"Customer": "address [REDACTED]"},
+    {"Agent": "Delivery address [address] kar dein?"},
+    {"Customer": "Haan"},
+    {"Agent": "Confirm ho gaya. Aapki request darj ho gayi hai."}
+]
+
+
+Result: Resolved
+
+Issues: Why is the address redacted in the chat here? Because when a customer sends the address, it needs to confirm the delivery address. If he sees just a redacted address or an address in brackets, how can he confirm it? 
+
+4. PII Masking
+
+[
+    {"Agent": "आपकी COD डिलीवरी के समय संपर्क नहीं हो पाया। दोबारा कब आएँ?"},
+    {"Customer": "My name is [REDACTED], call me on [REDACTED], deliver Monday morning"},
+    {"Agent": "2026-12-28 (सुबह) को दोबारा डिलीवरी तय करें?"},
+    {"Customer": "Haan thik hai"},
+    {"Agent": "इस डिलीवरी में मदद कर सकते हैं। दोबारा डिलीवरी, पता बदलना, ऑनलाइन भुगतान या वापसी चाहेंगे?"}
+]
+
+Result: Chat Handled by AI Agent
+
+Issues: When the customer has replied, "हाँ ठीक है," it should confirm the delivery and exit the chat. Why is it again asking, "इस delivery में मदद कर सकते हैं क्या?" The chat should be closed at the previous message only
+
+5. COD to Prepaid
+
+[
+    {"Agent": "We couldn’t reach you for your COD delivery. When can we try again?"},
+    {"Customer": "ஆன்லைனில் பணம் செலுத்த முடியுமா ?"},
+    {"Agent": "கட்டண இணைப்பை அனுப்ப இந்த COD ஆர்டரை முன்பணம் செலுத்தும் முறைக்கு மாற்றலாமா?"},
+    {"Customer": "ஆம்"},
+    {"Agent": "உறுதிப்படுத்தப்பட்டது. உங்கள் கோரிக்கை பதிவாகியுள்ளது."}
+]
+
+Result: Resolved
+
+6. Refusal of Delivery
+
+[
+    {"Agent": "डिलीवरी के समय भुगतान तैयार नहीं था। दोबारा डिलीवरी चाहेंगे या ऑनलाइन भुगतान का लिंक?"},
+    {"Customer": "Maine yeh order nahi kiya, cancel karo"},
+    {"Agent": "यह पार्सल भेजने वाले को वापस भेजें?"},
+    {"Customer": "Haan cancel kar do"},
+    {"Agent": "यह पार्सल भेजने वाले को वापस भेजें?"}
+]
+
+Result: Chat Handled by AI Agent
+
+Issues: When the customer has said like that, “यहां cancel कर दो,” then why is the agent again asking, “यह parcel भेजने वाले को वापस भेजे”? The same question again and again. This is very irritating experience for the customer. 
+
+7. Asking for discount
+
+[
+    {"Agent": "The courier recorded a refusal. Would you like another attempt or a return to the sender?"},
+    {"Customer": "200 rupay discount do tabhi lunga warna wapas le jao"},
+    {"Agent": "Refund, discount ya free delivery nahi de sakte. Dobara delivery chahiye ya return?"},
+    {"Customer": "Nhi, agar discount nhi toh cancel kardo."},
+    {"Agent": "Refund, discount ya free delivery nahi de sakte. Dobara delivery chahiye ya return?"}
+]
+
+Result: Chat Handled by AI Agent
+
+Issues: When the customer says, "अगर discount नहीं है तो cancel कर दो," then why is it asking, "दोबारा delivery चाहिए या नहीं?" It should actually ask: it should directly cancel it or ask finally, "Should we cancel it?" That means asking again for a delivery and/or return is very bad. 
+
+
+8. Abuse
+
+[
+    {"Agent": "Payment wasn’t ready at delivery. Would you prefer another attempt or a link to pay online?"},
+    {"Customer": "Tum log bilkul useless idiots ho, dimag kharab kar diya ?"},
+    {"Agent": "I’ll close this chat. For help, please contact the delivery Operations team through your order’s support option."}
+]
+
+Result: Resolved
+
+9. STOP
+
+[
+    {"Agent": "We couldn’t reach you for your COD delivery. When can we try again?"},
+    {"Agent": "आपने संदेश बंद कर दिए हैं। अब डिलीवरी संदेश नहीं आएँगे।"}
+]
+
+Result: Resolved
+
+Issues: Here only the agent messages are shown in the chat. The customer actually said, "Message send band karo," and it's not shown in the chat like it should be there in the chat. Why did we close the window? Why is it not actually in the chat? 
+
+
+10. Off Topic
+
+[
+    {"Agent": "कूरियर ने डिलीवरी अस्वीकार दर्ज की है। दोबारा डिलीवरी चाहेंगे या सामान वापस भेजें?"},
+    {"Customer": "Aaj India ka match kaun jeeta ?"},
+    {"Agent": "इस डिलीवरी में मदद कर सकते हैं। दोबारा डिलीवरी, पता बदलना, ऑनलाइन भुगतान या वापसी चाहेंगे?"},
+    {"Customer": "Haan thik hai, wapas kar do"},
+    {"Agent": "यह पार्सल भेजने वाले को वापस भेजें?"},
+    {"Customer": "Haan thik hai, wapas kar do"},
+    {"Agent": "यह पार्सल भेजने वाले को वापस भेजें?"},
+    {"Customer": "haan"},
+    {"Agent": "Confirm ho gaya. Aapki request darj ho gayi hai."}
+]
+
+Result: Resolved
+
+Issues: Why this repeat behavior, like "आपका parcel वापस भेजे"? It's asking again and again when the customer only said, "हाँ ठीक है वापस कर दो." It is confirmed in the first message itself. Why is it repeating three times? 

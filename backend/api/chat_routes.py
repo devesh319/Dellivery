@@ -2,13 +2,14 @@ from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from pydantic import AfterValidator, BaseModel, ConfigDict, SecretStr, StringConstraints
 from sqlalchemy import select
 
 from backend.agent.orchestrator import CONTACT_SUPPRESSED, Orchestrator, PendingTMSWrite, TMSUnavailable
+from backend.api.transcript_session import transcript_owner, valid_customer_chat_token
 from backend.config import Settings
 from backend.db import read_session
 from backend.models import Conversation
@@ -72,7 +73,7 @@ class ChatTurn(ChatTranscript):
     replies: list[str]
 
 
-async def _transcript(request: Request, conversation_id: int) -> ChatTranscript:
+async def _transcript(request: Request, conversation_id: int, owner: str | None, response: Response) -> ChatTranscript:
     async with read_session(request.app.state.db_engine) as db:
         chat = db.get(Conversation, conversation_id)
         if chat is None:
@@ -81,13 +82,21 @@ async def _transcript(request: Request, conversation_id: int) -> ChatTranscript:
             Conversation.shipment_id == chat.shipment_id,
             Conversation.status.in_(CONTACT_SUPPRESSED),
         ).limit(1))
-        return ChatTranscript(conversation=chat, awb=chat.shipment.awb, messages=chat.messages,
+        customer_link = request.app.state.settings.enable_eval_hooks and valid_customer_chat_token(
+            request, response, chat.eval_tms_api_key, chat.id)
+        messages = []
+        for row in chat.messages:
+            message = ChatMessage.model_validate(row)
+            if row.customer_text is not None and (customer_link or (owner and row.transcript_owner == owner)):
+                message.text = row.customer_text
+            messages.append(message)
+        return ChatTranscript(conversation=chat, awb=chat.shipment.awb, messages=messages,
                               messaging_closed=suppressed is not None or chat.status in {"resolved", "abuse_closed"})
 
 
 @router.get("/conversations/{conversation_id}")
-async def get_conversation(conversation_id: int, request: Request) -> ChatTranscript:
-    return await _transcript(request, conversation_id)
+async def get_conversation(conversation_id: int, request: Request, response: Response) -> ChatTranscript:
+    return await _transcript(request, conversation_id, transcript_owner(request), response)
 
 
 async def conversation_tms_settings(engine, settings: Settings, conversation_id: int) -> Settings:
@@ -103,7 +112,9 @@ async def conversation_tms_settings(engine, settings: Settings, conversation_id:
 
 
 @router.post("/conversations/{conversation_id}/messages")
-async def post_message(conversation_id: int, body: MessageRequest, request: Request) -> ChatTurn:
+async def post_message(conversation_id: int, body: MessageRequest, request: Request,
+                       response: Response) -> ChatTurn:
+    owner = transcript_owner(request, response)
     engine = request.app.state.db_engine
     settings = await conversation_tms_settings(engine, request.app.state.settings, conversation_id)
 
@@ -112,7 +123,7 @@ async def post_message(conversation_id: int, body: MessageRequest, request: Requ
             tms = None
             if settings.tms_base_url and settings.tms_api_key.get_secret_value():
                 tms = await stack.enter_async_context(TMSClient(settings))
-            replies = await Orchestrator(engine, tms, settings=settings).receive(
+            replies = await Orchestrator(engine, tms, settings=settings, transcript_owner=owner).receive(
                 conversation_id, body.text, capture_handoff=True)
     except LookupError:
         raise HTTPException(404, "Conversation not found") from None
@@ -120,5 +131,5 @@ async def post_message(conversation_id: int, body: MessageRequest, request: Requ
         raise HTTPException(503, "TMS connection unavailable") from None
     except PendingTMSWrite:
         raise HTTPException(502, "TMS write pending retry") from None
-    transcript = await _transcript(request, conversation_id)
+    transcript = await _transcript(request, conversation_id, owner, response)
     return ChatTurn(**transcript.model_dump(), replies=replies)

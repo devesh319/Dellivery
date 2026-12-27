@@ -1,4 +1,4 @@
-"""Local parsing and decision rules. Only a later, standalone assent authorizes a write."""
+"""Local parsing and decision rules. A confirmation must agree with the pending proposal."""
 
 import re
 from datetime import date, timedelta
@@ -23,12 +23,34 @@ WEEKDAYS = (
 TERMINAL = {"resolved", "ops", "abuse_closed", "opted_out"}
 YES = {"yes", "yes correct", "correct", "confirm", "confirmed", "yes please", "yes confirm",
        "ok", "okay", "हाँ", "हां", "हाँ सही है", "हां सही है", "जी हाँ", "haan", "haan sahi hai",
-       "haan theek hai", "ஆம்", "ஆம் சரி", "சரி"}
+       "haan theek hai", "haan thik hai", "हाँ ठीक है", "हां ठीक है", "ஆம்", "ஆம் சரி", "சரி"}
 NO = {"no", "nope", "no thanks", "नहीं", "नहीं जी", "nahi", "nahin", "இல்லை", "வேண்டாம்"}
 
 
 def answer(text: str) -> str:
     return " ".join(re.sub(r"[,!?.।]+", " ", normalized(text)).split())
+
+
+# Match the whole instruction so a negation, condition, or correction cannot
+# authorize a pending write just because the message begins with "yes".
+_RETURN = (r"(?:cancel|wapas) (?:kar ?do|karo)|wapas le jao|"
+           r"(?:कैंसिल|वापस) (?:कर दो|करो)|(?:cancel|return) (?:it|the parcel)")
+
+
+def return_instruction(text: str) -> bool:
+    words = answer(text)
+    return bool(re.fullmatch(_RETURN, words) or any(
+        words.startswith(yes + " ") and re.fullmatch(_RETURN, words[len(yes) + 1:])
+        for yes in YES
+    ))
+
+
+def return_without_discount(text: str) -> bool:
+    condition = (r"(?:(?:nhi|nahi|nahin|no|नहीं) )?"
+                 r"(?:(?:agar )?discount (?:nhi|nahi|nahin)(?: hai)? (?:toh?|then)|"
+                 r"(?:अगर )?(?:discount|डिस्काउंट|छूट) नहीं(?: है)? तो|"
+                 r"if (?:there is |there's )?no discount(?: then)?)")
+    return bool(re.fullmatch(rf"{condition} (?:{_RETURN})", answer(text)))
 
 
 _HINDI = re.compile(r"[\u0904-\u0939\u0958-\u0961]")

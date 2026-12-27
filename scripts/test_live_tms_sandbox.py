@@ -15,7 +15,7 @@ async def main() -> None:
         page = await anext(client.ndr_pages(status="open"), [])
         print("NDRs fetched:", len(page))
         if page:
-            print("First event:", page[0])
+            print("First event:", page[1])
 
         # 2. Check valid & invalid pincodes
         valid = await client.is_serviceable("560038")

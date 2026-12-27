@@ -11,11 +11,15 @@ const closedStatuses = ['resolved', 'abuse_closed', 'stopping', 'opted_out']
 const pendingWriteDetail = 'TMS write pending retry'
 
 async function api(path, { body, signal } = {}) {
+  const headers = {}
+  const token = new URLSearchParams(window.location.hash.slice(1)).get('access')
+  if (token && path.startsWith('/api/chat/conversations/')) headers['X-Customer-Chat-Token'] = token
+  if (body) headers['Content-Type'] = 'application/json'
   const response = await fetch(path, {
+    headers,
     cache: 'no-store', signal,
     ...(body && {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }),
   })
@@ -66,7 +70,7 @@ function ownership(chat) {
   return chat.status === 'ops' ? 'Awaiting Ops' : 'AI handling'
 }
 
-function MessageList({ messages, simulator = false, previews = {} }) {
+function MessageList({ messages, simulator = false }) {
   const end = useRef(null)
   const lastId = messages.at(-1)?.id
   useEffect(() => {
@@ -78,7 +82,9 @@ function MessageList({ messages, simulator = false, previews = {} }) {
       {messages.map(message => (
         <article key={message.id} className={`bubble ${message.role === 'customer' ? 'customer-bubble' : 'staff-bubble'}`}>
           {!simulator && <strong>{{ customer: 'Customer', agent: 'AI agent', ops: 'Ops agent' }[message.role] ?? message.role}</strong>}
-          <p>{previews[message.id] ?? message.text}</p>
+          <p>{simulator && message.role === 'agent' && message.text.includes('[address]')
+            ? 'To review the full address, open your private customer chat link.'
+            : message.text}</p>
           <time dateTime={message.created_at} title={dateTime.format(new Date(message.created_at))}>
             {time.format(new Date(message.created_at))}
           </time>
@@ -184,7 +190,7 @@ function ShipmentDetail({ awb, onClose, refreshList }) {
         </div>}
         <div className="detail-grid">
           <section className="transcript-panel">
-            <h3>Chat transcript</h3>
+            <h3>Ops transcript · personal details masked</h3>
             <MessageList messages={shipment.messages} />
             {chat?.human_takeover && !closed && <Composer key={chat.id} onSend={text => perform('reply', { text })}
               busy={pending === 'reply'} disabled={pending === 'takeover'} placeholder="Write a reply as Ops" button="Send" />}
@@ -296,7 +302,6 @@ function CustomerChat({ conversationId }) {
   const [sent, setSent] = useState(null)
   const [busy, setBusy] = useState(false)
   const [sendError, setSendError] = useState('')
-  const [previews, setPreviews] = useState({})
   const data = sent && (sent.messages.at(-1)?.id ?? 0) > (chat.data?.messages.at(-1)?.id ?? 0) ? sent : chat.data
 
   async function send(text) {
@@ -305,11 +310,6 @@ function CustomerChat({ conversationId }) {
     try {
       const result = await api(`${path}/messages`, { body: { text } })
       setSent(result)
-      // Keep the private address read-back on the sending screen only.
-      const last = result.messages.at(-1)
-      if (last?.role === 'agent' && last.text.includes('[address]') && result.replies.length) {
-        setPreviews(previous => ({ ...previous, [last.id]: result.replies.at(-1) }))
-      }
       return true
     } catch (error) {
       if (error.message === pendingWriteDetail) return true
@@ -330,10 +330,10 @@ function CustomerChat({ conversationId }) {
       </header>
       {(sendError || chat.error) && <p className="error" role="alert">{sendError || chat.error}</p>}
       {data ? <>
-        <MessageList messages={data.messages} simulator previews={previews} />
+        <MessageList messages={data.messages} simulator />
         {data.conversation.status === 'writing' &&
           <p className="chat-closed" role="status">We received your confirmation. Your delivery change is pending.</p>}
-        {data.messaging_closed || closedStatuses.includes(data.conversation.status)
+        {data.messaging_closed && data.conversation.status !== 'opted_out'
           ? <p className="chat-closed">This conversation is closed.</p>
           : <Composer onSend={send} busy={busy} placeholder="Type a message" button="Send" />}
       </> : !chat.error && <p className="empty">Loading conversation…</p>}

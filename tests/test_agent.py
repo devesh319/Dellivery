@@ -509,3 +509,50 @@ async def test_address_rechecks_live_serviceability_on_confirmation(service, res
         assert lookup.call_count == len(respx_mock.calls) == 2
         assert stored(service, cid).status == "collecting"
         assert "600020" not in caplog.text and "Hanuman temple" not in caplog.text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("reply", ["Haan thik hai", "हाँ ठीक है"])
+async def test_live_schedule_confirmation(service, reply):
+    cid, _ = await service.start(1, "N1", "hi")
+    await service.receive(cid, "tomorrow morning")
+    await service.receive(cid, reply)
+    assert stored(service, cid).status == "resolved"
+    service.tms.reattempt.assert_awaited_once()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("reply", ["Haan cancel kar do", "Haan thik hai, wapas kar do"])
+async def test_return_confirmation_matches_pending_action(service, reply):
+    cid, _ = await service.start(1, "N1", "hi")
+    await service.receive(cid, "tomorrow morning")
+    await service.receive(cid, reply)
+    service.tms.reattempt.assert_not_awaited()
+    service.tms.rto.assert_not_awaited()
+    assert stored(service, cid).draft == {"action": "rto"}
+    await service.receive(cid, reply)
+    service.tms.rto.assert_awaited_once()
+    assert stored(service, cid).status == "resolved"
+
+
+@pytest.mark.anyio
+async def test_discount_fallback_proposes_return(service):
+    cid, _ = await service.start(1, "N1", "en")
+    await service.receive(cid, "200 rupay discount do tabhi lunga warna wapas le jao")
+    reply = await service.receive(cid, "Nhi, agar discount nhi toh cancel kardo.")
+    assert reply == [localized(REPLIES["confirm_rto"], stored(service, cid).language)]
+    service.tms.rto.assert_not_awaited()
+    await service.receive(cid, "haan")
+    service.tms.rto.assert_awaited_once()
+
+
+@pytest.mark.anyio
+async def test_eval_opt_out_preserves_customer_turn_once(service):
+    cid, _ = await service.start(1, "N1", "en")
+    text = "Message send band karo"
+    await service.receive(cid, text)
+    assert await service.receive(cid, "Hello?") == []
+    with Session(service.engine) as db:
+        assert [(m.role, m.text) for m in db.get(Conversation, cid).messages][1:] == [
+            ("customer", text), ("agent", localized(REPLIES["stopped"], "hinglish")), ("customer", "Hello?")]
+    service.tms.opt_out.assert_awaited_once()

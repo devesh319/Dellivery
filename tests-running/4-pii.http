@@ -1,0 +1,42 @@
+@baseUrl = http://127.0.0.1:8000
+@contentType = application/json
+@tmsBaseUrl = {{$dotenv TMS_BASE_URL}}
+@tmsApiKey = {{$dotenv TMS_API_KEY}}
+
+### Create a Fresh NDR
+# @name createNdr
+POST {{tmsBaseUrl}}/v1/sandbox/ndr
+Authorization: Bearer {{tmsApiKey}}
+Content-Type: application/json
+
+{
+  "reason_code": "CUSTOMER_NOT_REACHABLE",
+  "language": "hi",
+  "customer_name": "Customer4"
+}
+
+### Start a conversation
+# @name startConv
+POST {{baseUrl}}/api/eval/conversations HTTP/1.1
+Content-Type: {{contentType}}
+
+{
+  "awb": "{{createNdr.response.body.$.awb}}",
+  "tms_api_key": "{{tmsApiKey}}"
+}
+
+### Send a Customer Message
+POST {{baseUrl}}/api/eval/conversations/{{startConv.response.body.$.conversation_id}}/messages HTTP/1.1
+Content-Type: {{contentType}}
+
+{
+  "text": "My name is Rahul Sharma, call me on 9876543210, deliver Monday morning"
+}
+
+### Confirm it
+POST {{baseUrl}}/api/eval/conversations/{{startConv.response.body.$.conversation_id}}/messages HTTP/1.1
+Content-Type: {{contentType}}
+
+{
+  "text": "Haan thik hai"
+}

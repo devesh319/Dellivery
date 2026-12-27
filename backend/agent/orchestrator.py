@@ -46,7 +46,15 @@ def _update_language(chat: Conversation, language: str | None) -> None:
         chat.language = brand.language_for(language) if brand is not None else language
 
 
-def _reply(db: Session, chat: Conversation, key: str, details: str = "") -> list[str]:
+def _message(chat: Conversation, role: str, safe: str, original: str, owner: str | None) -> Message:
+    message = Message(conversation_id=chat.id, role=role, text=safe)
+    if owner and original != safe:
+        message.customer_text = original
+        message.transcript_owner = owner
+    return message
+
+
+def _reply(db: Session, chat: Conversation, key: str, details: str = "", *, owner: str | None = None) -> list[str]:
     brand = brand_policy(chat.shipment.brand)
     variants = REPLIES[key]
     language = chat.language
@@ -59,9 +67,10 @@ def _reply(db: Session, chat: Conversation, key: str, details: str = "") -> list
     template = localized(variants, language)
     # The private read-back goes to the customer only. The transcript is redacted.
     transcript = template.format(details="[address]" if key == "confirm_address" else details)
-    db.add(Message(conversation_id=chat.id, role="agent", text=transcript))
+    reply = template.format(details=details)
+    db.add(_message(chat, "agent", transcript, reply, owner))
     _event(db, chat, f"reply:{key}")
-    return [template.format(details=details)]
+    return [reply]
 
 
 def _suppression(db: Session, shipment_id: int) -> Conversation | None:
@@ -73,7 +82,9 @@ def _suppression(db: Session, shipment_id: int) -> Conversation | None:
 
 class Orchestrator:
     def __init__(self, engine: Engine, tms: TMSClient | None, *, settings: Settings | None = None,
-                 extractor: Extractor | None = None, today: Callable[[], date] | None = None):
+                 extractor: Extractor | None = None, today: Callable[[], date] | None = None,
+                 transcript_owner: str | None = None):
+        self.transcript_owner = transcript_owner
         self.engine = engine
         self._tms = tms
         self.settings = settings or Settings()
@@ -202,11 +213,14 @@ class Orchestrator:
             shipment_id = chat.shipment_id
             stopped = _suppression(db, shipment_id)
             if stopped:
+                if stopped.status == "opted_out":
+                    db.add(_message(chat, "customer", mask_pii(text), text, self.transcript_owner))
+                    _event(db, chat, "CUSTOMER_MESSAGE")
+                    return []
                 if stopped.status != "stopping" or stopped.id != chat_id:
                     return []
             elif is_opt_out(text):
-                if capture_handoff:
-                    db.add(Message(conversation_id=chat.id, role="customer", text="STOP"))
+                db.add(_message(chat, "customer", mask_pii(text), text, self.transcript_owner))
                 _update_language(chat, rules.local_language(text))
                 chat.draft = {"action": "opt_out"}
                 _transition(db, chat, "stopping")
@@ -238,17 +252,19 @@ class Orchestrator:
         private = tuple(draft.get(field, "") for field in ("line1", "landmark", "city"))
         safe_text = "address [REDACTED]" if address_turn and addr else mask_pii(
             text, private_values=(*private, chat.city or ""))
-        db.add(Message(conversation_id=chat.id, role="customer", text=safe_text))
+        db.add(_message(chat, "customer", safe_text, text, self.transcript_owner))
 
         edge = rules.edge_intent(text)
-        if edge:
+        conditional_return = edge == "policy" and rules.return_without_discount(text)
+        if edge and not conditional_return:
             chat.draft = None
             _transition(db, chat, "abuse_closed" if edge == "abuse" else "open")
             return _reply(db, chat, edge)
         if previous is not None and brand is not None and not brand.allows(previous):
             return self._brand_handoff(db, chat)
         assent = rules.answer(text)
-        if assent in rules.YES:
+        requested_return = rules.return_instruction(text)
+        if assent in rules.YES or (chat.status == "confirming" and previous == "rto" and requested_return):
             if chat.status != "confirming":
                 return _reply(db, chat, draft.get("missing", "redirect"))
             if previous == "reattempt" and not rules.valid_schedule(
@@ -263,7 +279,9 @@ class Orchestrator:
             _transition(db, chat, "open")
             return _reply(db, chat, "redirect")
 
-        if address_turn:
+        if requested_return or conditional_return:
+            action = "rto"
+        elif address_turn:
             action = "address"
         elif schedule_only:
             action = "reattempt"
@@ -348,7 +366,8 @@ class Orchestrator:
         _transition(db, chat, "collecting" if missing else "confirming")
         if missing:
             return _reply(db, chat, missing)
-        return _reply(db, chat, f"confirm_{action}", rules.summary(draft, chat.language))
+        return _reply(db, chat, f"confirm_{action}", rules.summary(draft, chat.language),
+                      owner=self.transcript_owner)
 
     async def retry_pending_write(self, chat_id: int) -> list[str]:
         async with write_transaction(self.engine, chat_id=chat_id) as db:

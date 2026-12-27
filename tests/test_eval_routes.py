@@ -107,6 +107,20 @@ async def test_confirmed_address_write_completes_before_reply(settings, respx_mo
         response = await client.post(url, json={"text": "Flat 2, near Park, pincode 411021"})
         expect = localized(REPLIES["confirm_address"], "hi").format(details="Flat 2, Park, Pune, 411021")
         assert response.json() == {"messages": [{"text": expect}]}
+        history = f"/api/chat/conversations/{chat_id}"
+        transcript = (await client.get(history)).json()["messages"]
+        assert [m["text"] for m in transcript[-2:]] == ["Flat 2, near Park, pincode 411021", expect]
+        assert "Flat 2" not in (await client.get("/api/ops/shipments/TARGET")).text
+        client.cookies.clear()
+        public = (await client.get(history)).json()["messages"]
+        assert public[-2]["text"] == "address [REDACTED]"
+        assert "[address]" in public[-1]["text"]
+        customer_url = created.headers["Customer-Chat-URL"]
+        assert customer_url.startswith(f"http://test/chat/{chat_id}#access=")
+        headers = {"X-Customer-Chat-Token": customer_url.split("#access=")[1]}
+        private = (await client.get(history, headers=headers)).json()["messages"]
+        assert [m["text"] for m in private[-2:]] == ["Flat 2, near Park, pincode 411021", expect]
+        assert (await client.get(history)).json()["messages"] == private
         assert not address.called
 
     # Recreate the app to prove the message route gets the original tenant key from storage.
@@ -179,3 +193,19 @@ def test_ops_retries_only_the_confirmed_reattempt_after_tms_500(settings, respx_
         assert call.request.headers["Authorization"] == f"Bearer {key}"
         assert call.request.headers["Idempotency-Key"] == "N1:reattempt"
         assert json.loads(call.request.content) == {"date": day.isoformat(), "slot": "evening", "note": ""}
+
+
+
+def test_eval_inbound_after_stop(settings, respx_mock):
+    mock_feed(respx_mock)
+    write = respx_mock.post(f"{BASE_URL}/v1/shipments/TARGET/opt-out").respond(204)
+    with TestClient(create_app(settings)) as client:
+        created = client.post(START, json={"awb": "TARGET", "tms_api_key": uuid4().hex}).json()
+        chat_id = created["conversation_id"]
+        url = f"{START}/{chat_id}/messages"
+        assert len(client.post(url, json={"text": "मैसेज भेजना बंद करो ?"}).json()["messages"]) == 1
+        assert client.post(url, json={"text": "Hello?"}).json() == {"messages": []}
+        transcript = client.get(f"/api/chat/conversations/{chat_id}").json()["messages"]
+        assert [m["role"] for m in transcript] == ["agent", "customer", "agent", "customer"]
+        assert transcript[-1]["text"] == "Hello?"
+        assert write.call_count == 1

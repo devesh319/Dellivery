@@ -92,6 +92,11 @@ def test_stop_still_applies_during_takeover(client):
     assert stopped["messaging_closed"]
     assert len(stopped["replies"]) == 1
     assert client.post(customer, json={"text": "STOP"}).json()["replies"] == []
+    hello = client.post(customer, json={"text": "Hello?"}).json()
+    assert hello["replies"] == []
+    assert hello["conversation"]["status"] == "opted_out"
+    transcript = client.get(f"{CHAT}/{chat_id}").json()["messages"]
+    assert (transcript[-1]["role"], transcript[-1]["text"]) == ("customer", "Hello?")
     assert stop.call_count == 1
     assert stop.calls.last.request.headers["Idempotency-Key"]
     assert client.post(f"{OPS}/conversations/{chat_id}/reply", json={"text": "Hello"}).status_code == 409
