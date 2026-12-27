@@ -169,3 +169,46 @@ def test_metrics_count_distinct_shipments_and_use_all_model_costs(client):
         "contacted": 3, "resolved": 2, "rescued_count": 1, "rescued_pct": pytest.approx(100 / 3),
         "median_time_to_resolve_mins": 10, "cost_per_rescued_inr": 3,
     }
+
+
+def test_takeover_masks_pii_in_ops_transcript(client):
+    with Session(client.app.state.db_engine) as db:
+        chat = add_chat(db, "MASKED-TAKEOVER", human_takeover=True)
+        chat_id = chat.id
+        db.commit()
+
+    raw = "Call me on 9876543210, my email is priya@example.com"
+    client.post(f"{CHAT}/{chat_id}/messages", json={"text": raw})
+    ops_detail = client.get(f"{OPS}/shipments/MASKED-TAKEOVER").text
+    assert "9876543210" not in ops_detail
+    assert "priya@example.com" not in ops_detail
+    assert "[REDACTED]" in ops_detail
+
+
+def test_remind_endpoint_and_conversation_status_filter(client):
+    with Session(client.app.state.db_engine) as db:
+        chat = add_chat(db, "REMIND-ME", status="open")
+        chat_id = chat.id
+        db.commit()
+
+    assert len(client.get(f"{OPS}/shipments", params={"conversation_status": "open"}).json()) == 1
+    assert client.get(f"{OPS}/shipments", params={"conversation_status": "ops"}).json() == []
+
+    first = client.post(f"{OPS}/conversations/{chat_id}/remind")
+    assert first.status_code == 200
+    assert first.json()["sent"] is True
+    assert first.json()["reminder_sent"] is True
+    assert first.json()["status"] == "open"
+
+    second = client.post(f"{OPS}/conversations/{chat_id}/remind")
+    assert second.status_code == 200
+    assert second.json()["sent"] is False
+    assert second.json()["status"] == "ops"
+
+    third = client.post(f"{OPS}/conversations/{chat_id}/remind")
+    assert third.status_code == 200
+    assert third.json()["sent"] is False
+    assert third.json()["status"] == "ops"
+
+    assert len(client.get(f"{OPS}/shipments", params={"conversation_status": "ops"}).json()) == 1
+    assert client.post(f"{OPS}/conversations/999/remind").status_code == 404

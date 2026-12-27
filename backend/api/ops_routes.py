@@ -60,6 +60,13 @@ class TakeoverState(BaseModel):
     human_takeover: bool
 
 
+class ReminderResult(BaseModel):
+    sent: bool
+    messages: list[str]
+    status: str
+    reminder_sent: bool
+
+
 def _summary(shipment: Shipment, chat: Conversation | None) -> ShipmentSummary:
     return ShipmentSummary(id=shipment.id, awb=shipment.awb, brand=shipment.brand,
                            reason_code=shipment.reason_code, status=shipment.status,
@@ -98,12 +105,14 @@ async def get_metrics(request: Request) -> Metrics:
 
 @router.get("/shipments")
 async def list_shipments(request: Request, status: str | None = None, brand: str | None = None,
-                         reason_code: str | None = None, language: str | None = None) -> list[ShipmentSummary]:
+                         reason_code: str | None = None, language: str | None = None,
+                         conversation_status: str | None = None) -> list[ShipmentSummary]:
     latest_id = select(Conversation.id).where(Conversation.shipment_id == Shipment.id).order_by(
         Conversation.created_at.desc(), Conversation.id.desc()).limit(1).correlate(Shipment).scalar_subquery()
     query = select(Shipment, Conversation).outerjoin(Conversation, Conversation.id == latest_id)
     for column, value in ((Shipment.status, status), (Shipment.brand, brand),
-                          (Shipment.reason_code, reason_code), (Conversation.language, language)):
+                          (Shipment.reason_code, reason_code), (Conversation.language, language),
+                          (Conversation.status, conversation_status)):
         if value is not None:
             query = query.where(column == value)
 
@@ -149,6 +158,21 @@ async def reply(conversation_id: int, body: MessageRequest, request: Request) ->
     except PermissionError as exc:
         raise HTTPException(409, str(exc)) from None
     return ChatMessage.model_validate(message)
+
+
+@router.post("/conversations/{conversation_id}/remind")
+async def remind(conversation_id: int, request: Request) -> ReminderResult:
+    engine = request.app.state.db_engine
+    try:
+        messages = await Orchestrator(engine, None).no_reply(conversation_id)
+    except LookupError:
+        raise HTTPException(404, "Conversation not found") from None
+    async with read_session(engine) as db:
+        chat = db.get(Conversation, conversation_id)
+        if chat is None:
+            raise HTTPException(404, "Conversation not found")
+        return ReminderResult(sent=bool(messages), messages=messages,
+                              status=chat.status, reminder_sent=chat.reminder_sent)
 
 
 @router.post("/conversations/{conversation_id}/retry-write", status_code=204)

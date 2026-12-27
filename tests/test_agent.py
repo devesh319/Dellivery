@@ -556,3 +556,46 @@ async def test_eval_opt_out_preserves_customer_turn_once(service):
         assert [(m.role, m.text) for m in db.get(Conversation, cid).messages][1:] == [
             ("customer", text), ("agent", localized(REPLIES["stopped"], "hinglish")), ("customer", "Hello?")]
     service.tms.opt_out.assert_awaited_once()
+
+
+@pytest.mark.anyio
+async def test_regex_edge_cases_do_not_hijack_schedule_or_policy(service, respx_mock):
+    from backend.agent import state_machine as rules
+    from backend.tms.client import NDREvent
+
+    assert not rules.address_clue("Address is fine, deliver tomorrow evening")
+    assert not rules.address_clue("Don't change address, just cancel it")
+    assert rules.edge_intent("No discount needed, send tomorrow evening") is None
+    assert "slot" not in rules.local_schedule("good morning", date(2026, 12, 24))
+    assert rules.return_instruction("Haan, cancel it please")
+    assert rules.return_instruction("Haan, return the order")
+
+    cid, _ = await service.start(1, "N1", "en", city="Mumbai")
+    reply, = await service.receive(cid, "Flat 302, Shanti Apartments, near SBI ATM, Pune 411021")
+    assert "Pune, 411021" in reply and "Mumbai" not in reply
+
+    cid2, _ = await service.start(1, "N2", "en", city="Bengaluru")
+    reply2, = await service.receive(cid2, "My address is 42 MG Road, near Metro, 560001")
+    assert "42 MG Road" in reply2 and "560001" in reply2
+
+    respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        json=model_reply("reattempt", language="en", day="2026-12-25", slot="evening"))
+    cid3, _ = await service.start(1, "N3", "en")
+    reply3, = await service.receive(cid3, "No discount needed, address is fine, send tomorrow evening")
+    assert "2026-12-25" in reply3
+
+    # Existing non-eval conversation (eval_tms_api_key IS NULL) must reject eval hijack.
+    event = NDREvent(awb="A1", ndr_id="N99", reason_code="ADDRESS_ISSUE")
+    with pytest.raises(PermissionError):
+        await service.start_eval(event, "tenant-key-1")
+
+
+def test_conversation_unique_constraint_prevents_duplicate_ndr(service):
+    from sqlalchemy.exc import IntegrityError
+
+    with Session(service.engine) as db:
+        db.add(Conversation(shipment_id=1, ndr_id="DUP1", language="en"))
+        db.commit()
+        db.add(Conversation(shipment_id=1, ndr_id="DUP1", language="hi"))
+        with pytest.raises(IntegrityError):
+            db.flush()

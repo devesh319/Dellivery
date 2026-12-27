@@ -114,9 +114,11 @@ class Orchestrator:
             stmt = shipment_upsert(self.engine.dialect.name).values(
                 awb=event.awb, brand=event.brand, reason_code=event.reason_code, status=event.status or "open")
             shipment_id = db.scalar(stmt.returning(Shipment.id))
+            if self.engine.dialect.name != "sqlite":
+                db.execute(select(Shipment.id).where(Shipment.id == shipment_id).with_for_update())
             other_tenant = db.scalar(select(Conversation.id).where(
                 Conversation.shipment_id == shipment_id,
-                Conversation.eval_tms_api_key != key,
+                Conversation.eval_tms_api_key.is_distinct_from(key),
             ).limit(1))
             if other_tenant is not None:
                 raise PermissionError("Shipment already belongs to another eval credential")
@@ -225,7 +227,8 @@ class Orchestrator:
                 chat.draft = {"action": "opt_out"}
                 _transition(db, chat, "stopping")
             elif chat.human_takeover or (capture_handoff and chat.status == "ops"):
-                db.add(Message(conversation_id=chat.id, role="customer", text=text))
+                safe_text = mask_pii(text, private_values=(chat.city or "",))
+                db.add(_message(chat, "customer", safe_text, text, self.transcript_owner))
                 _event(db, chat, "CUSTOMER_MESSAGE")
                 return []
             elif chat.status in rules.TERMINAL:
@@ -248,7 +251,10 @@ class Orchestrator:
         prior_language = chat.language
         _update_language(chat, rules.local_language(text, is_schedule=schedule_only))
         addr = rules.address_fields(text, draft.get("missing"))
-        address_turn = rules.address_clue(text) or (previous == "address" and bool(addr) and not schedule)
+        address_turn = (
+            (rules.address_clue(text) and (not schedule or bool(rules.address_fields(text, None))))
+            or (previous == "address" and bool(addr) and not schedule)
+        )
         private = tuple(draft.get(field, "") for field in ("line1", "landmark", "city"))
         safe_text = "address [REDACTED]" if address_turn and addr else mask_pii(
             text, private_values=(*private, chat.city or ""))

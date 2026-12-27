@@ -33,8 +33,9 @@ def answer(text: str) -> str:
 
 # Match the whole instruction so a negation, condition, or correction cannot
 # authorize a pending write just because the message begins with "yes".
-_RETURN = (r"(?:cancel|wapas) (?:kar ?do|karo)|wapas le jao|"
-           r"(?:कैंसिल|वापस) (?:कर दो|करो)|(?:cancel|return) (?:it|the parcel)")
+_RETURN = (r"(?:cancel|wapas) (?:kar ?do|karo)|wapas (?:le jao|bhej ?do)|mat bhejo|"
+           r"(?:कैंसिल|वापस) (?:कर दो|करो)|"
+           r"(?:cancel|return) (?:it|this|the (?:parcel|order)|order)(?: please)?")
 
 
 def return_instruction(text: str) -> bool:
@@ -84,6 +85,9 @@ def edge_intent(text: str) -> str | None:
     if re.search(r"\b(idiots?|useless|stupid|morons?|bewakoof|bakwa{1,2}s|bekaar|pagal|go to hell)\b"
                  r"|बेवकूफ|बेकार|मूर्ख|பயனற்ற|முட்டாள்", text):
         return "abuse"
+    if re.search(r"\b(?:no\s+(?:discounts?|refunds?|free delivery)\s+(?:needed|required)|"
+                 r"without\s+(?:any\s+)?(?:discounts?|refunds?))\b", text):
+        return None
     if re.search(r"\b(discounts?|refunds?|free delivery|chhoot|chhut)\b|छूट|रिफंड|मुफ़्त|मुफ्त|தள்ளுபடி|இலவச|பணத்தைத் திருப்பி", text):
         return "policy"
     return None
@@ -125,7 +129,18 @@ def local_schedule(text: str, today: date) -> dict:
                 result["date"] = (today + timedelta(days=offset)).isoformat()
                 break
     for slot, variants in SLOTS.items():
-        if any(word in text for word in variants):
+        matched = False
+        for word in variants:
+            if word.isascii():
+                if slot == "morning" and re.search(r"\bgood\s+morning\b", text):
+                    continue
+                if re.search(rf"(?<!\w){re.escape(word)}(?!\w)", text):
+                    matched = True
+                    break
+            elif word in text:
+                matched = True
+                break
+        if matched:
             result["slot"] = slot
             break
     if re.search(r"\bnight\b|रात|\braat\b|இரவு", text):
@@ -142,12 +157,27 @@ _PIN = re.compile(r"(?<!\w)(?:pin(?:\s?code)?|पिनकोड|पिन क�
 _LANDMARK = re.compile(r"(?:\b(?:near|opposite|beside|landmark)\b\s*[:=-]?\s*([^,;]+)|"
                        r"([^,;]+?)\s+(?:ke paas|के पास|அருகில்))", re.I)
 _CITY = re.compile(r"(?:^|[,;]\s*)city\s*[:=-]\s*([^,;]+)", re.I)
-_ADDRESS_INTRO = re.compile(r"\baddress\s*(?:[:=]|is\s+(?:wrong|incorrect)\s*[.;]\s*it\s+is\b)", re.I)
+_TRAILING_CITY = re.compile(r",\s*([A-Za-z]{3,}(?:[ ]+[A-Za-z]{3,})?)\s+(?=[0-9]{6}\b)")
+_NON_CITY_WORDS = frozenset({
+    "pin", "pincode", "code", "near", "landmark", "opposite", "beside",
+    "sector", "phase", "block", "road", "lane", "street", "nagar", "colony",
+    "extension", "ext", "apartment", "apartments", "apt", "enclave", "vihar", "park", "garden",
+})
+_ADDRESS_INTRO = re.compile(
+    r"\b(?:(?:my|new|updated|correct)\s+)?address\s*(?:[:=]|is\s+(?:wrong|incorrect)\s*[.;]\s*it\s+is\b"
+    r"|is\s+(?!(?:wrong|incorrect|galat|fine|ok|okay|correct|same|good)\b))",
+    re.I,
+)
 
 
 def address_clue(text: str) -> bool:
-    return bool(_PIN.search(text) or (_HOUSE.search(text) and _LANDMARK.search(text))
-                or re.search(r"\b(address|flat|pincode|landmark)\b|पता|முகவரி", text, re.I))
+    if _PIN.search(text) or (_HOUSE.search(text) and _LANDMARK.search(text)):
+        return True
+    if re.search(r"\b(?:address|flat|house|plot|pincode|landmark)\b|पता|முகவரி", text, re.I):
+        if re.search(r"\b(?:is\s+(?:fine|ok|okay|correct|same|good)|don'?t\s+change|no\s+change)\b", text, re.I):
+            return False
+        return True
+    return False
 
 
 def address_fields(text: str, missing: str | None) -> dict:
@@ -155,6 +185,11 @@ def address_fields(text: str, missing: str | None) -> dict:
     if missing == "pincode" and re.fullmatch(r"[0-9][\w/-]*", text.strip()):
         return {"pincode": text.strip()}
     fields = {}
+    if trailing := _TRAILING_CITY.search(text):
+        candidate = trailing[1].strip()
+        if not set(candidate.casefold().split()).intersection(_NON_CITY_WORDS):
+            fields["city"] = candidate
+            text = text[:trailing.start()] + " " + text[trailing.end():]
     pin = _PIN.search(text) or re.search(r"(?<!\w)([0-9]{5,}[\w/-]*)(?!\w)", text)
     if pin:
         fields["pincode"] = pin[1]

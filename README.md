@@ -21,7 +21,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the system diagram, data model, safet
 | --- | --- | --- | --- |
 | **M1** | Discovery note (`docs/discovery.md`, ≤2 pages) | Done | Users, current process, metrics, constraints, scope/non-scope, risks. |
 | **M2** | Resilient TMS client | Done | 29 RPM per-key limiter, `Retry-After`, exponential backoff + jitter, 50/page pagination, deterministic `Idempotency-Key`. `poll_ndr()` is one-pass (no background scheduler yet). |
-| **M3** | Multilingual conversation agent | Done | 5 reason openers × 4 languages (EN/HI/Hinglish/TA), structured extraction, confirmation gate, pincode check, abuse/discount handlers, 1-reminder cap. `no_reply()` is implemented and tested but not yet wired to a live timer/Ops button. |
+| **M3** | Multilingual conversation agent | Done | 5 reason openers × 4 languages (EN/HI/Hinglish/TA), structured extraction, confirmation gate, pincode check, abuse/discount handlers, 1-reminder cap (manual Ops trigger via `/remind`; no automatic timer yet). |
 | **M4** | TMS write-back & event timeline | Done | Durable `writing`/`stopping` states, synchronous eval writes, HTTP status logging, Ops retry endpoint for failed writes. |
 | **M5** | Ops Console (`/ops`) & chat simulator (`/chat/:id`) | Done | 6 KPIs (incl. ₹ cost/rescue), filters, masked transcript, timeline, human takeover, manual reply, handback, 4s polling. |
 | **M6** | Safety (PII masking, policy, STOP opt-out) | Done | LLM payload masking, `httpx` URL redaction, SQL parameter hiding, no refund/discount promises, durable STOP opt-out across sibling conversations. |

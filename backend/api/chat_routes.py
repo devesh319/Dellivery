@@ -59,6 +59,7 @@ class ConversationState(BaseModel):
     status: str
     language: str
     human_takeover: bool
+    reminder_sent: bool = False
     created_at: Timestamp
 
 

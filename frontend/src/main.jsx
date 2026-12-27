@@ -133,8 +133,12 @@ const kpis = [
   ['cost_per_rescued_inr', 'Cost per rescue', inr],
 ]
 
-const filterFields = [['status', 'NDR status'], ['brand', 'Brand'], ['reason_code', 'Reason'], ['language', 'Language']]
-const filterValue = (row, field) => field === 'language' ? row.latest_conversation?.language : row[field]
+const filterFields = [['status', 'NDR status'], ['conversation_status', 'Chat status'], ['brand', 'Brand'], ['reason_code', 'Reason'], ['language', 'Language']]
+const filterValue = (row, field) => {
+  if (field === 'language') return row.latest_conversation?.language
+  if (field === 'conversation_status') return row.latest_conversation?.status
+  return row[field]
+}
 const filterLabel = (field, value) => field === 'brand' ? value : field === 'language' ? languages[value] ?? value : label(value)
 
 function timelineLabel(event) {
@@ -186,9 +190,13 @@ function ShipmentDetail({ awb, onClose, refreshList }) {
         {chat && <div className="detail-actions">
           <span className="pill" data-tone={tone(chat)}>{ownership(chat)}</span>
           <a href={`/chat/${chat.id}`} target="_blank" rel="noreferrer">Open customer chat ↗</a>
-          {chat.status === 'writing' && !chat.human_takeover && !closed &&
+          {(chat.status === 'stopping' || (chat.status === 'writing' && !chat.human_takeover && !closed)) &&
             <button className="primary" disabled={!!pending} onClick={() => perform('retry-write', {})}>
               {pending === 'retry-write' ? 'Retrying…' : 'Retry TMS write'}
+            </button>}
+          {!closed && !chat.human_takeover && chat.status !== 'writing' && chat.status !== 'ops' &&
+            <button className="primary" disabled={!!pending} onClick={() => perform('remind', {})}>
+              {pending === 'remind' ? 'Sending…' : chat.reminder_sent ? 'Escalate to Ops' : 'Send reminder'}
             </button>}
           {!closed && <button className="primary takeover" disabled={!!pending}
             onClick={() => perform('takeover', { human_takeover: !chat.human_takeover })}>
