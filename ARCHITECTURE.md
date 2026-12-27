@@ -53,7 +53,7 @@ FastAPI serves both the REST API and the built React + Vite + Tailwind frontend 
 
 ## Data Model
 
-![ER Diagram](diagrams/er-diagram-v1.png)
+![ER Diagram](diagrams/er-diagram-v2.png)
 
 - **`shipments`**: `id`, `awb` (unique), `brand`, `reason_code`, `status` (`open`/`closed`), `created_at`.
 - **`conversations`**: `id`, `shipment_id` (FK), `ndr_id`, `language`, `status` (`open`, `collecting`, `confirming`, `writing`, `stopping`, `resolved`, `ops`, `abuse_closed`, `opted_out`), `city`, `draft` (JSON payload awaiting confirmation/write), `reminder_sent`, `human_takeover`, `eval_tms_api_key`, `input_tokens`, `output_tokens`, `estimated_cost_inr`, `created_at`.
