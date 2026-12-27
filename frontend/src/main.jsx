@@ -285,13 +285,33 @@ function OpsConsole() {
           <h1>Ops Console</h1>
           <p>Follow failed deliveries and step in when a customer needs a person.</p>
         </div>
-        {unlocked
-          ? <button onClick={() => { operatorKey = ''; setUnlocked(false) }}>Lock operator controls</button>
-          : <form onSubmit={unlock}>
-              <input type="password" name="accessKey" aria-label="Operator access key" placeholder="Operator access key" required />
-              <button type="submit">Unlock operator controls</button>
-              {loginError && <span role="alert">{loginError}</span>}
-            </form>}
+        <section className={`operator-access ${unlocked ? 'is-unlocked' : ''}`} aria-label="Operator access">
+          <div className="operator-access-copy">
+            <div className="operator-access-heading">
+              <h2>Operator access</h2>
+              <span className={`operator-access-status ${unlocked ? 'is-unlocked' : ''}`} role="status">
+                {unlocked ? 'Controls unlocked' : 'Read-only mode'}
+              </span>
+            </div>
+            <p id="operator-access-help">
+              {unlocked
+                ? 'You can now manage conversations and retry TMS actions.'
+                : 'Enter your operator key to manage conversations and retry TMS actions.'}
+            </p>
+          </div>
+          {unlocked
+            ? <button className="operator-lock" type="button" onClick={() => { operatorKey = ''; setUnlocked(false) }}>
+                Lock Operator Controls
+              </button>
+            : <form className="operator-access-form" onSubmit={unlock}>
+                <label className="sr-only" htmlFor="operator-access-key">Enter Operator Key</label>
+                <input id="operator-access-key" type="password" name="accessKey" autoComplete="current-password"
+                  aria-describedby={`operator-access-help${loginError ? ' operator-login-error' : ''}`}
+                  placeholder="Enter Operator Key" required />
+                <button className="primary" type="submit">Unlock Operator Controls</button>
+                {loginError && <span className="operator-login-error" id="operator-login-error" role="alert">{loginError}</span>}
+              </form>}
+        </section>
         <section className="kpis grid" aria-label="Pilot metrics">
           {kpis.map(([key, title, format]) => {
             const value = metrics.data?.[key]
