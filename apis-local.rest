@@ -2,6 +2,9 @@
 @contentType = application/json
 @tmsApiKey = {{$dotenv TMS_API_KEY}}
 
+### Check TMS Sandbox Health
+POST https://d2fx6o52qv8n2b.cloudfront.net/v1/sandbox/tenants HTTP/1.1
+
 ### Health Check
 GET {{baseUrl}}/health HTTP/1.1
 
