@@ -16,7 +16,7 @@ Build a multilingual (English, Hindi, Hinglish, Tamil) AI chat agent for Dellive
    - Send a deterministic `Idempotency-Key` header on every write so retries after dropped responses never double-book couriers.
    - Always check pincode serviceability via the TMS pincode endpoint before writing an address update.
 2. **Delivery & Policy Rules:**
-   - Re-attempt window: today + 1 to 3 days, NO Sundays, slots: `morning`, `afternoon`, `evening`.
+   - Re-attempt window: today to 3 days ahead (IST), NO Sundays, slots: `morning`, `afternoon`, `evening`.
    - Address updates require house/flat number, landmark, and valid 6-digit serviceable pincode.
    - COD-to-prepaid: capture intent and write back to TMS (TMS sends the payment link).
    - Never promise refunds, discounts, or free delivery.

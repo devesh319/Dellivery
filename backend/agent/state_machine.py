@@ -4,7 +4,7 @@ import re
 from datetime import date, timedelta
 
 from backend.agent.prompts import localized
-from backend.safety.pii import normalized
+from backend.safety.pii import normalized, strip_contact_pii
 
 SLOTS = {
     "morning": ("morning", "सुबह", "subah", "காலை"),
@@ -121,7 +121,7 @@ def valid_schedule(day: str | None, slot: str | None, today: date) -> bool:
         wanted = date.fromisoformat(day or "")
     except ValueError:
         return False
-    return 1 <= (wanted - today).days <= 3 and wanted.weekday() != 6 and slot in SLOTS
+    return 0 <= (wanted - today).days <= 3 and wanted.weekday() != 6 and slot in SLOTS
 
 
 def schedule_only(text: str) -> bool:
@@ -255,6 +255,7 @@ def address_fields(text: str, missing: str | None) -> dict:
     if pin:
         fields["pincode"] = pin[1]
         text = text[:pin.start()] + text[pin.end():]
+    text = strip_contact_pii(text)
     city = _CITY.search(text)
     if city:
         fields["city"] = city[1].strip()
@@ -267,7 +268,10 @@ def address_fields(text: str, missing: str | None) -> dict:
         text = text[intro.end():].lstrip()
     house = _HOUSE.search(text)
     if house:
-        fields["line1"] = text[house.start():].strip(" ,.;।")
+        cleaned = re.sub(r"\s*,\s*(?:,\s*)+", ", ", text[house.start():])
+        cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,.;।")
+        if cleaned:
+            fields["line1"] = cleaned
     if not fields and missing in ("city", "landmark") and text.strip():
         fields[missing] = text.strip()
     return fields

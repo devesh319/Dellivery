@@ -168,8 +168,6 @@ def test_ops_retries_only_the_confirmed_reattempt_after_tms_500(settings, respx_
         chat_id = created.json()["conversation_id"]
         url = f"{START}/{chat_id}/messages"
         internal_id = client.get("/api/ops/shipments/TARGET").json()["latest_conversation"]["id"]
-        settings.ops_access_key = SecretStr(uuid4().hex)
-        client.headers["Authorization"] = f"Bearer {settings.ops_access_key.get_secret_value()}"
         retry_url = f"/api/ops/conversations/{internal_id}/retry-write"
         assert client.post(url, json={"text": f"{day} evening"}).status_code == 200
         assert client.post(retry_url).status_code == 204

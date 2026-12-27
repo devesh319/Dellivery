@@ -14,11 +14,11 @@ services:
         value: "true"
       - key: ENABLE_NDR_WORKER
         value: "true"
+      - key: NDR_POLL_INTERVAL_SECONDS
+        value: "300"
       - key: TMS_BASE_URL
         value: https://d2fx6o52qv8n2b.cloudfront.net
       - key: TMS_API_KEY
-        sync: false
-      - key: OPS_ACCESS_KEY
         sync: false
       - key: OPENAI_API_KEY
         sync: false

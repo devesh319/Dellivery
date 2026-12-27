@@ -117,7 +117,7 @@ async def test_concurrent_clients_and_retries_share_only_their_keys_quota(
         assert route.call_count == 31
 
 
-@pytest.mark.parametrize("dropped", [httpx.ReadTimeout, httpx.RemoteProtocolError])
+@pytest.mark.parametrize("dropped", [httpx.ReadTimeout, httpx.RemoteProtocolError, httpx.ConnectError])
 async def test_write_committed_before_response_was_lost(client, settings, respx_mock, clock, dropped):
     bookings = {}
     attempts = []

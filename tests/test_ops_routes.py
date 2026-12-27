@@ -22,10 +22,9 @@ TMS_URL = "https://tms.example.test"
 @pytest.fixture
 def client(tmp_path):
     settings = Settings(database_url=f"sqlite:///{tmp_path / 'ops.db'}", enable_eval_hooks=False,
-                        ops_access_key=SecretStr("unit-test-operator"), tms_base_url=TMS_URL, tms_api_key=SecretStr("sandbox-test"),
+                        tms_base_url=TMS_URL, tms_api_key=SecretStr("sandbox-test"),
                         openai_api_key=SecretStr(""))
     with TestClient(create_app(settings)) as client:
-        client.headers["Authorization"] = f"Bearer {settings.ops_access_key.get_secret_value()}"
         yield client
 
 
@@ -236,7 +235,7 @@ def test_remind_endpoint_and_conversation_status_filter(client):
     assert client.post(f"{OPS}/conversations/999/remind").status_code == 404
 
 
-def test_public_dashboard_is_read_only_and_private_chat_link_is_scoped(client):
+def test_ops_controls_are_open_and_private_chat_link_is_scoped(client):
     with Session(client.app.state.db_engine) as db:
         chat = add_chat(db, "PRIVATE")
         cid = chat.id
@@ -244,12 +243,27 @@ def test_public_dashboard_is_read_only_and_private_chat_link_is_scoped(client):
         db.commit()
     detail = "/api/ops/shipments/PRIVATE"
     link = client.get(detail).json()["customer_chat_url"]
-    client.headers.pop("Authorization")
-    public = client.get(detail).json()
-    assert not public["can_operate"] and public["customer_chat_url"] is None
-    for action in ("takeover", "remind", "retry-write", "reply"):
-        assert client.post(f"{OPS}/conversations/{cid}/{action}", json={"text":"hello"}).status_code == 403
-    assert client.post(f"{CHAT}/{cid}/messages", json={"text":"hello"}).status_code == 403
+    assert link is not None and "#access=" in link
+    assert client.post(f"{OPS}/conversations/{cid}/takeover", json={"human_takeover": True}).status_code == 200
+    assert client.post(f"{OPS}/conversations/{cid}/takeover", json={"human_takeover": False}).status_code == 200
+    assert client.post(f"{CHAT}/{cid}/messages", json={"text": "hello"}).status_code == 403
     token = {"X-Customer-Chat-Token": link.split("#access=")[1]}
-    assert client.post(f"{CHAT}/{other}/messages", headers=token, json={"text":"hello"}).status_code == 403
-    assert client.post(f"{CHAT}/{cid}/messages", headers=token, json={"text":"tomorrow morning"}).status_code == 200
+    assert client.post(f"{CHAT}/{other}/messages", headers=token, json={"text": "hello"}).status_code == 403
+    assert client.post(f"{CHAT}/{cid}/messages", headers=token, json={"text": "tomorrow morning"}).status_code == 200
+
+
+def test_shipments_supports_pagination_and_safe_awb_search(client):
+    with Session(client.app.state.db_engine) as db:
+        for awb in ("DLV-100", "DLV-200", "DLV_300", "OTHER-999"):
+            add_chat(db, awb)
+        db.commit()
+
+    page1 = client.get(f"{OPS}/shipments", params={"limit": 2, "offset": 0}).json()
+    page2 = client.get(f"{OPS}/shipments", params={"limit": 2, "offset": 2}).json()
+    assert len(page1) == 2 and len(page2) == 2
+    assert {row["awb"] for row in page1 + page2} == {"DLV-100", "DLV-200", "DLV_300", "OTHER-999"}
+    assert [row["awb"] for row in client.get(f"{OPS}/shipments", params={"q": "dlv-"}).json()] == [
+        "DLV-200", "DLV-100",
+    ]
+    assert [row["awb"] for row in client.get(f"{OPS}/shipments", params={"q": "_300"}).json()] == ["DLV_300"]
+    assert client.get(f"{OPS}/shipments", params={"q": "%"}).json() == []

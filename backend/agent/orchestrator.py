@@ -449,17 +449,17 @@ class Orchestrator:
             _event(db, chat, f"write:{action}:attempt")
             try:
                 if action == "address":
-                    await self.tms.update_address(*args, **{key: draft[key] for key in (
+                    response = await self.tms.update_address(*args, **{key: draft[key] for key in (
                         "line1", "landmark", "city", "pincode")})
                 elif action == "reattempt":
-                    await self.tms.reattempt(*args, date=date.fromisoformat(draft["date"]),
-                                             slot=draft["slot"], note="")
+                    response = await self.tms.reattempt(*args, date=date.fromisoformat(draft["date"]),
+                                                        slot=draft["slot"], note="")
                 elif action == "prepaid":
-                    await self.tms.prepaid(*args)
+                    response = await self.tms.prepaid(*args)
                 elif action == "rto":
-                    await self.tms.rto(*args, reason="customer_requested_return")
+                    response = await self.tms.rto(*args, reason="customer_requested_return")
                 elif action == "opt_out":
-                    await self.tms.opt_out(*args)
+                    response = await self.tms.opt_out(*args)
                 else:
                     raise RuntimeError("Unknown pending action")
             except (httpx.HTTPError, ValueError, TMSUnavailable) as exc:
@@ -473,7 +473,8 @@ class Orchestrator:
                 # Preserve the intent and failure event for a later retry.
                 db.commit()
                 raise PendingTMSWrite("TMS write pending retry") from None
-            _event(db, chat, f"write:{action}:success")
+            status_code = response.status_code if isinstance(response, httpx.Response) else None
+            _event(db, chat, f"write:{action}:success", tms_http_status=status_code)
             chat.draft = None
             _transition(db, chat, "opted_out" if action == "opt_out" else "resolved")
             return _reply(db, chat, "stopped" if action == "opt_out" else "done")

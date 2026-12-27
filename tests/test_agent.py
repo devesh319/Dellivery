@@ -372,7 +372,7 @@ async def test_dropped_optout_response_blocks_reminders_and_retries_same_write(s
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("invalid", ["2026-12-27 morning", "today morning", "2026-12-28 evening", "Sunday morning",
+@pytest.mark.parametrize("invalid", ["2026-12-27 morning", "2026-12-28 evening", "Sunday morning",
                                      "tomorrow night"])
 async def test_invalid_schedule_and_confirmation_gate(service, invalid):
     cid, _ = await service.start(1, "N1", "en")
@@ -388,6 +388,22 @@ async def test_invalid_schedule_and_confirmation_gate(service, invalid):
     await service.receive(cid, "haan sahi hai")
     service.tms.reattempt.assert_awaited_once_with("A1", "N1", date=date(2026, 12, 25),
                                                   slot="evening", note="")
+
+
+@pytest.mark.anyio
+async def test_same_day_reattempt_allowed_except_sunday(service):
+    cid, _ = await service.start(1, "N1", "en")
+    reply, = await service.receive(cid, "today evening")
+    assert "2026-12-24" in reply and "evening" in reply
+    service.tms.reattempt.assert_not_called()
+    await service.receive(cid, "Yes")
+    service.tms.reattempt.assert_awaited_once_with("A1", "N1", date=date(2026, 12, 24),
+                                                  slot="evening", note="")
+
+    service.today = lambda: date(2026, 12, 27)  # Sunday in IST
+    cid2, _ = await service.start(1, "N2", "en")
+    reply, = await service.receive(cid2, "today evening")
+    assert "excluding Sundays" in reply
 
 
 @pytest.mark.anyio
@@ -463,6 +479,51 @@ async def test_address_correction_and_check_before_confirm(service):
         assert all(value not in transcript for value in address.values())
     await service.receive(cid, "हाँ, सही है")
     service.tms.update_address.assert_awaited_once_with("A1", "N1", **address)
+
+
+@pytest.mark.anyio
+async def test_address_fields_strip_inline_phone_and_email_before_tms_write(service):
+    cid, _ = await service.start(1, "N1", "en", city="Bengaluru")
+    reply, = await service.receive(
+        cid,
+        "Flat 302, Shanti Apartments, near SBI ATM, call 9876543210, email dev@example.com, pincode 560038",
+    )
+    assert "9876543210" not in reply
+    assert "dev@example.com" not in reply
+    assert "Flat 302, Shanti Apartments, SBI ATM, Bengaluru, 560038" in reply
+    service.tms.update_address.return_value = httpx.Response(201)
+    await service.receive(cid, "Yes")
+    service.tms.update_address.assert_awaited_once_with(
+        "A1", "N1",
+        line1="Flat 302, Shanti Apartments",
+        landmark="SBI ATM",
+        city="Bengaluru",
+        pincode="560038",
+    )
+    with Session(service.engine) as db:
+        success = db.scalars(select(TimelineEvent).where(
+            TimelineEvent.conversation_id == cid,
+            TimelineEvent.event_type == "write:address:success",
+        )).one()
+        assert success.tms_http_status == 201
+
+
+@pytest.mark.anyio
+async def test_extractor_retries_transient_errors_and_fails_fast_on_401(service, respx_mock, monkeypatch):
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    route = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(side_effect=[
+        httpx.ConnectError("reset"),
+        httpx.Response(429, headers={"Retry-After": "1"}),
+        httpx.Response(200, json=model_reply("prepaid", language="en")),
+    ])
+    cid, _ = await service.start(1, "N1", "en")
+    assert await service.receive(cid, "Can I pay online?") == [localized(REPLIES["confirm_prepaid"], "en")]
+    assert route.call_count == 3
+
+    unauthorized = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(401)
+    cid2, _ = await service.start(1, "N2", "en")
+    assert await service.receive(cid2, "Can I pay online?") == [localized(REPLIES["ops"], "en")]
+    assert unauthorized.call_count == 4
 
 
 @pytest.mark.anyio
@@ -589,7 +650,7 @@ async def test_address_requires_actual_house_number_and_exact_pin(service, caplo
 async def test_stale_confirmation_revalidates_date(service):
     cid, _ = await service.start(1, "N1", "en")
     await service.receive(cid, "tomorrow afternoon")
-    service.today = lambda: date(2026, 12, 25)
+    service.today = lambda: date(2026, 12, 26)
     await service.receive(cid, "yes")
     assert stored(service, cid).status == "collecting"
     service.tms.reattempt.assert_not_awaited()

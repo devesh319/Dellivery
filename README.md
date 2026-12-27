@@ -11,7 +11,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the system diagram, data model, safet
 - **Customer chat:** `https://dellivery-ndr-agent-1sku.onrender.com/chat/<conversation_id>`
 - **Health check:** `https://dellivery-ndr-agent-1sku.onrender.com/health`
 - **Eval API:** `https://dellivery-ndr-agent-1sku.onrender.com/api/eval/conversations`
-- **Test access:** Anyone can browse the masked Ops Console. To use takeover, replies, reminders or retries, enter the deployment's `OPS_ACCESS_KEY` in **Unlock operator controls**. Supply this key privately to the demo operator. Open a writable customer simulator using the `Customer-Chat-URL` returned by eval start or the customer link in an unlocked Ops detail.
+- **Test access:** No login is required for `/ops` in the pilot demo — anyone can browse the masked Ops Console, use takeover/replies/reminders/retries, and open the writable customer simulator via **Open customer chat ↗** (which carries the per-chat `#access=` token) or the `Customer-Chat-URL` header returned by eval start.
 
 > **Note:** Deployed on Render's free tier — the first request after 15 minutes of inactivity may take 30–60 seconds to wake up.
 
@@ -54,7 +54,6 @@ Open `http://localhost:8000` (redirects to `/ops`). For PostgreSQL, install the 
 
 | Variable | Purpose |
 | --- | --- |
-| `OPS_ACCESS_KEY` | A separate random secret for operator writes. Set it in Render Environment or local `.env` and restart. An empty value leaves Ops read-only. |
 | `DATABASE_URL` | Defaults to `sqlite:///./dellivery.db`. Use a `postgresql+psycopg://` URL for PostgreSQL. |
 | `TMS_BASE_URL`, `TMS_API_KEY` | Sandbox URL and tenant key for normal chat and polling. Eval start takes its tenant key in the request. |
 | `OPENAI_API_KEY`, `EXTRACTION_MODEL` | Model credentials and model name. Defaults to `gpt-4o-mini`. |
@@ -100,7 +99,7 @@ uv run python eval/run_eval.py --live-model
 For an unattended demo, enable the worker and create a synthetic NDR in its sandbox tenant. Find the AWB in `/ops` and open its customer simulator from the shipment detail. The opener is already in the simulator transcript. Use short reminder intervals in a dedicated demo environment to show the single reminder and subsequent Ops handoff. Keep one application process per tenant key and use a persistent database to retain conversations and timers across restarts. On Render free tier, processing pauses while the service sleeps.
 
 1. Start a conversation via `POST /api/eval/conversations` with a test AWB and tenant key. Open the URL from the `Customer-Chat-URL` header and locate the AWB in `/ops`.
-2. Ask for another attempt 1–3 days ahead in IST (excluding Sundays) with `morning`, `afternoon`, or `evening`. Confirm the proposed details in a separate message and verify the write event in the Ops timeline.
+2. Ask for another attempt from today to 3 days ahead in IST (excluding Sundays) with `morning`, `afternoon`, or `evening`. Confirm the proposed details in a separate message and verify the write event in the Ops timeline.
 3. Open a second conversation to test human takeover: click **Take Over** in `/ops`, send a manual reply, verify it appears in `/chat/<id>`, and click **Hand Back to AI**.
 
 ## AI Usage Log

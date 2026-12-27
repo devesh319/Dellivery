@@ -147,7 +147,7 @@ class TMSClient:
             await self._limiter.acquire(self._key)
             try:
                 response = await self._http.request(method, path, **kwargs)
-            except (httpx.TimeoutException, httpx.ReadError, httpx.RemoteProtocolError):
+            except (httpx.TimeoutException, httpx.ReadError, httpx.RemoteProtocolError, httpx.ConnectError):
                 # The server may already have committed a write before disconnecting.
                 if attempt == 3:
                     raise
@@ -215,8 +215,8 @@ class TMSClient:
         self, awb: str, ndr_id: str, *, date: date, slot: Slot, note: str
     ) -> httpx.Response:
         today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
-        if not 1 <= (date - today).days <= 3 or date.weekday() == 6:
-            raise ValueError("Re-attempt must be 1 to 3 days ahead in IST, excluding Sundays")
+        if not 0 <= (date - today).days <= 3 or date.weekday() == 6:
+            raise ValueError("Re-attempt must be today to 3 days ahead in IST, excluding Sundays")
         if slot not in ("morning", "afternoon", "evening"):
             raise ValueError("Invalid re-attempt slot")
         return await self._write(

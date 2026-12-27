@@ -89,6 +89,17 @@ _LABELED_ADDRESS = re.compile(
 )
 
 
+_CONTACT_CHUNK = re.compile(
+    rf"(?<!\w)(?:(?:call|contact|phone|tel|mob(?:ile)?|email|reach(?:\s+me)?)(?:\s+me)?(?:\s+(?:on|at))?\s*[:=-]?\s*)?(?:{_PHONE.pattern}|{_EMAIL.pattern})",
+    re.IGNORECASE,
+)
+
+
+def strip_contact_pii(text: str) -> str:
+    """Remove inline phone numbers and emails from structured address text."""
+    return _CONTACT_CHUNK.sub("", text)
+
+
 def mask_pii(text: str, *, private_values: tuple[str, ...] = ()) -> str:
     """Replace PII spans while preserving surrounding text and formatting."""
     spans = [match.span() for pattern in (_PHONE, _EMAIL, _ADDRESS, _LOCALITY) for match in pattern.finditer(text)]

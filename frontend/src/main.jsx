@@ -10,11 +10,8 @@ const languages = { en: 'English', hi: 'Hindi', hinglish: 'Hinglish', ta: 'Tamil
 const closedStatuses = ['resolved', 'abuse_closed', 'stopping', 'opted_out']
 const pendingWriteDetail = 'TMS write pending retry'
 
-let operatorKey = ''
-
-async function api(path, { body, signal, accessKey = operatorKey } = {}) {
+async function api(path, { body, signal } = {}) {
   const headers = {}
-  if (accessKey && path.startsWith('/api/ops/')) headers.Authorization = `Bearer ${accessKey}`
   const token = new URLSearchParams(window.location.hash.slice(1)).get('access')
   if (token && path.startsWith('/api/chat/conversations/')) headers['X-Customer-Chat-Token'] = token
   if (body) headers['Content-Type'] = 'application/json'
@@ -27,6 +24,10 @@ async function api(path, { body, signal, accessKey = operatorKey } = {}) {
     }),
   })
   if (response.status === 204) return null
+  const isJson = response.headers.get('content-type')?.includes('application/json')
+  if (!isJson) {
+    throw new Error(response.ok ? 'Unexpected server response' : `Server error (HTTP ${response.status})`)
+  }
   const result = await response.json()
   if (!response.ok) throw new Error(result.detail || 'Request failed')
   return result
@@ -40,6 +41,10 @@ function usePolling(path) {
     const controller = new AbortController()
     let timer
     async function poll() {
+      if (document.hidden) {
+        timer = setTimeout(poll, 4000)
+        return
+      }
       try {
         const data = await api(path, { signal: controller.signal })
         if (!controller.signal.aborted) setResult({ path, data })
@@ -51,8 +56,16 @@ function usePolling(path) {
         if (!controller.signal.aborted) timer = setTimeout(poll, 4000)
       }
     }
+    function onVisible() {
+      if (!document.hidden && !controller.signal.aborted) {
+        clearTimeout(timer)
+        poll()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisible)
     poll()
     return () => {
+      document.removeEventListener('visibilitychange', onVisible)
       controller.abort()
       clearTimeout(timer)
     }
@@ -137,6 +150,13 @@ const kpis = [
 ]
 
 const filterFields = [['status', 'NDR status'], ['conversation_status', 'Chat status'], ['brand', 'Brand'], ['reason_code', 'Reason'], ['language', 'Language']]
+const defaultFilterOptions = {
+  status: ['open', 'closed'],
+  conversation_status: ['open', 'collecting', 'confirming', 'writing', 'stopping', 'resolved', 'ops', 'abuse_closed', 'opted_out'],
+  reason_code: ['CUSTOMER_NOT_REACHABLE', 'ADDRESS_ISSUE', 'FUTURE_DELIVERY_REQUESTED', 'CUSTOMER_REFUSED', 'COD_NOT_READY'],
+  language: Object.keys(languages),
+}
+const pageLimit = 100
 const filterValue = (row, field) => {
   if (field === 'language') return row.latest_conversation?.language
   if (field === 'conversation_status') return row.latest_conversation?.status
@@ -199,15 +219,15 @@ function ShipmentDetail({ awb, onClose, refreshList }) {
         {chat && <div className="detail-actions">
           <span className="pill" data-tone={tone(chat)}>{ownership(chat)}</span>
           <a href={shipment.customer_chat_url || `/chat/${chat.id}`} target="_blank" rel="noreferrer">Open customer chat ↗</a>
-          {shipment.can_operate && (chat.status === 'stopping' || (chat.status === 'writing' && !chat.human_takeover && !closed)) &&
+          {(chat.status === 'stopping' || (chat.status === 'writing' && !chat.human_takeover && !closed)) &&
             <button className="primary" disabled={!!pending} onClick={() => perform('retry-write', {})}>
               {pending === 'retry-write' ? 'Retrying…' : 'Retry TMS write'}
             </button>}
-          {shipment.can_operate && !closed && !chat.automatic_outreach && !chat.human_takeover && chat.status !== 'writing' && chat.status !== 'ops' &&
+          {!closed && !chat.automatic_outreach && !chat.human_takeover && chat.status !== 'writing' && chat.status !== 'ops' &&
             <button className="primary" disabled={!!pending} onClick={() => perform('remind', {})}>
               {pending === 'remind' ? 'Sending…' : chat.reminder_sent ? 'Escalate to Ops' : 'Send reminder'}
             </button>}
-          {shipment.can_operate && !closed && <button className="primary takeover" disabled={!!pending}
+          {!closed && <button className="primary takeover" disabled={!!pending}
             onClick={() => perform('takeover', { human_takeover: !chat.human_takeover })}>
             {chat.human_takeover ? 'Hand Back to AI' : 'Take Over'}
           </button>}
@@ -216,7 +236,7 @@ function ShipmentDetail({ awb, onClose, refreshList }) {
           <section className="transcript-panel">
             <h3>Ops transcript · personal details masked</h3>
             <MessageList messages={shipment.messages} />
-            {shipment.can_operate && chat?.human_takeover && !closed && <Composer key={chat.id} onSend={text => perform('reply', { text })}
+            {chat?.human_takeover && !closed && <Composer key={chat.id} onSend={text => perform('reply', { text })}
               busy={pending === 'reply'} disabled={pending === 'takeover'} placeholder="Write a reply as Ops" button="Send" />}
           </section>
           <section className="timeline-panel">
@@ -238,37 +258,27 @@ function ShipmentDetail({ awb, onClose, refreshList }) {
 }
 
 function OpsConsole() {
-  const metrics = usePolling('/api/ops/metrics')
-  const shipments = usePolling('/api/ops/shipments')
-  const [unlocked, setUnlocked] = useState(false)
-  const [loginError, setLoginError] = useState('')
-  async function unlock(event) {
-    event.preventDefault()
-    const input = event.currentTarget.elements.accessKey
-    const key = input.value
-    try {
-      await api('/api/ops/operator', { accessKey: key })
-      operatorKey = key
-      input.value = ''
-      setUnlocked(true)
-      setLoginError('')
-    } catch (error) {
-      setLoginError(error.message)
-    }
-  }
   const awbInput = useRef(null)
   const [awbSearch, setAwbSearch] = useState('')
   const [filters, setFilters] = useState({})
+  const [limit, setLimit] = useState(pageLimit)
   const [selected, setSelected] = useState(null)
-  const awbQuery = awbSearch.trim().toLowerCase()
+  const awbQuery = awbSearch.trim()
+  const params = new URLSearchParams({ limit: String(limit) })
+  for (const [field] of filterFields) {
+    if (filters[field]) params.set(field, filters[field])
+  }
+  if (awbQuery) params.set('q', awbQuery)
+  const metrics = usePolling('/api/ops/metrics')
+  const shipments = usePolling(`/api/ops/shipments?${params.toString()}`)
   const hasFilters = Object.values(filters).some(Boolean)
   const rows = shipments.data ?? []
-  const visible = rows.filter(row => row.awb.toLowerCase().includes(awbQuery) &&
-    filterFields.every(([field]) => !filters[field] || filterValue(row, field) === filters[field]))
+  const visible = rows
   const error = metrics.error || shipments.error
 
   function updateAwbSearch(value) {
     setAwbSearch(value)
+    setLimit(pageLimit)
     if (selected && !selected.toLowerCase().includes(value.trim().toLowerCase())) setSelected(null)
   }
 
@@ -285,33 +295,6 @@ function OpsConsole() {
           <h1>Ops Console</h1>
           <p>Follow failed deliveries and step in when a customer needs a person.</p>
         </div>
-        <section className={`operator-access ${unlocked ? 'is-unlocked' : ''}`} aria-label="Operator access">
-          <div className="operator-access-copy">
-            <div className="operator-access-heading">
-              <h2>Operator access</h2>
-              <span className={`operator-access-status ${unlocked ? 'is-unlocked' : ''}`} role="status">
-                {unlocked ? 'Controls unlocked' : 'Read-only mode'}
-              </span>
-            </div>
-            <p id="operator-access-help">
-              {unlocked
-                ? 'You can now manage conversations and retry TMS actions.'
-                : 'Enter your operator key to manage conversations and retry TMS actions.'}
-            </p>
-          </div>
-          {unlocked
-            ? <button className="operator-lock" type="button" onClick={() => { operatorKey = ''; setUnlocked(false) }}>
-                Lock Operator Controls
-              </button>
-            : <form className="operator-access-form" onSubmit={unlock}>
-                <label className="sr-only" htmlFor="operator-access-key">Enter Operator Key</label>
-                <input id="operator-access-key" type="password" name="accessKey" autoComplete="current-password"
-                  aria-describedby={`operator-access-help${loginError ? ' operator-login-error' : ''}`}
-                  placeholder="Enter Operator Key" required />
-                <button className="primary" type="submit">Unlock Operator Controls</button>
-                {loginError && <span className="operator-login-error" id="operator-login-error" role="alert">{loginError}</span>}
-              </form>}
-        </section>
         <section className="kpis grid" aria-label="Pilot metrics">
           {kpis.map(([key, title, format]) => {
             const value = metrics.data?.[key]
@@ -328,7 +311,7 @@ function OpsConsole() {
             <div className="section-heading">
               <h2 id="shipments-heading">Shipments</h2>
               {shipments.data && <span className="shipment-count" role="status" aria-label="Matching shipments">
-                {number.format(visible.length)} of {number.format(rows.length)}
+                {number.format(rows.length)}{rows.length === limit ? '+' : ''} shown
               </span>}
               <div className="awb-search" role="search" aria-label="Shipments">
                 <input ref={awbInput} type="search" aria-label="Search by AWB" placeholder="Search by AWB" value={awbSearch}
@@ -344,19 +327,20 @@ function OpsConsole() {
             </div>
             <div className="filters flex flex-wrap">
               {filterFields.map(([field, title]) => {
-                const options = [...new Set(rows.map(row => filterValue(row, field)).filter(Boolean)
+                const options = [...new Set((defaultFilterOptions[field] ?? [])
+                  .concat(rows.map(row => filterValue(row, field)).filter(Boolean))
                   .concat(filters[field] ? [filters[field]] : []))].sort()
                 return (
                   <label key={field}>
                     {title}
-                    <select value={filters[field] ?? ''} onChange={event => setFilters({ ...filters, [field]: event.target.value })}>
+                    <select value={filters[field] ?? ''} onChange={event => { setFilters({ ...filters, [field]: event.target.value }); setLimit(pageLimit) }}>
                       <option value="">All</option>
                       {options.map(value => <option key={value} value={value}>{filterLabel(field, value)}</option>)}
                     </select>
                   </label>
                 )
               })}
-              {hasFilters && <button className="reset" onClick={() => setFilters({})}>Clear filters</button>}
+              {hasFilters && <button className="reset" onClick={() => { setFilters({}); setLimit(pageLimit) }}>Clear filters</button>}
             </div>
             <div className="table-scroll">
               <table>
@@ -379,11 +363,16 @@ function OpsConsole() {
               </table>
               {!visible.length && <p className="empty">{shipments.data
                 ? awbQuery ? `No shipments match this AWB${hasFilters ? ' with the current filters' : ''}.`
-                  : rows.length ? 'No shipments match these filters.' : 'No shipments have been imported yet.'
+                  : hasFilters ? 'No shipments match these filters.' : 'No shipments have been imported yet.'
                 : shipments.error ? 'Shipment data is unavailable.' : 'Loading shipments…'}</p>}
+              {rows.length === limit && limit < 500 && <div className="filters">
+                <button className="reset" type="button" onClick={() => setLimit(value => Math.min(value + pageLimit, 500))}>
+                  Load more (showing {number.format(rows.length)})
+                </button>
+              </div>}
             </div>
           </section>
-          {selected && <ShipmentDetail key={selected + unlocked} awb={selected} onClose={() => setSelected(null)}
+          {selected && <ShipmentDetail key={selected} awb={selected} onClose={() => setSelected(null)}
             refreshList={() => { shipments.refresh(); metrics.refresh() }} />}
         </div>
       </main>

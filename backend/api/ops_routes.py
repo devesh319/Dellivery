@@ -1,7 +1,7 @@
 from decimal import Decimal
 from statistics import median
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, select
 
@@ -9,7 +9,7 @@ from backend.agent.orchestrator import Orchestrator, PendingTMSWrite
 from backend.api.chat_routes import (
     ChatMessage, ConversationState, MessageRequest, PrivateRoute, Timestamp, conversation_tms_settings,
 )
-from backend.api.transcript_session import customer_chat_token, has_operator_access, require_operator
+from backend.api.transcript_session import customer_chat_token
 from backend.db import read_session
 from backend.models import Conversation, Message, Shipment, TimelineEvent
 from backend.tms.client import TMSClient
@@ -39,7 +39,6 @@ class EventView(BaseModel):
 
 
 class ShipmentDetail(ShipmentSummary):
-    can_operate: bool
     customer_chat_url: str | None
     conversations: list[ConversationState]
     messages: list[ChatMessage]
@@ -109,7 +108,10 @@ async def get_metrics(request: Request) -> Metrics:
 @router.get("/shipments")
 async def list_shipments(request: Request, status: str | None = None, brand: str | None = None,
                          reason_code: str | None = None, language: str | None = None,
-                         conversation_status: str | None = None) -> list[ShipmentSummary]:
+                         conversation_status: str | None = None,
+                         q: str | None = Query(default=None, max_length=64),
+                         limit: int | None = Query(default=None, ge=1, le=500),
+                         offset: int = Query(default=0, ge=0)) -> list[ShipmentSummary]:
     latest_id = select(Conversation.id).where(Conversation.shipment_id == Shipment.id).order_by(
         Conversation.created_at.desc(), Conversation.id.desc()).limit(1).correlate(Shipment).scalar_subquery()
     query = select(Shipment, Conversation).outerjoin(Conversation, Conversation.id == latest_id)
@@ -118,9 +120,15 @@ async def list_shipments(request: Request, status: str | None = None, brand: str
                           (Conversation.status, conversation_status)):
         if value is not None:
             query = query.where(column == value)
+    if q and (needle := q.strip()):
+        escaped = needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        query = query.where(Shipment.awb.ilike(f"%{escaped}%", escape="\\"))
+    query = query.order_by(Shipment.created_at.desc(), Shipment.id.desc()).offset(offset)
+    if limit is not None:
+        query = query.limit(limit)
 
     async with read_session(request.app.state.db_engine) as db:
-        rows = db.execute(query.order_by(Shipment.created_at.desc(), Shipment.id.desc()))
+        rows = db.execute(query)
         return [_summary(shipment, chat) for shipment, chat in rows]
 
 
@@ -136,23 +144,17 @@ async def get_shipment(awb: str, request: Request) -> ShipmentDetail:
             Conversation.shipment_id == shipment.id).order_by(Message.created_at, Message.id)))
         events = list(db.scalars(select(TimelineEvent).where(TimelineEvent.shipment_id == shipment.id).order_by(
             TimelineEvent.created_at, TimelineEvent.id)))
-        operator = has_operator_access(request)
         customer_url = None
-        if operator and chats:
+        if chats:
             latest = chats[-1]
             key = latest.eval_tms_api_key or request.app.state.settings.tms_api_key.get_secret_value()
             if key:
                 customer_url = f"/chat/{latest.id}#access={customer_chat_token(key, latest.id)}"
-        return ShipmentDetail(can_operate=operator, customer_chat_url=customer_url, **_summary(shipment, chats[-1] if chats else None).model_dump(),
+        return ShipmentDetail(customer_chat_url=customer_url, **_summary(shipment, chats[-1] if chats else None).model_dump(),
                               conversations=chats, messages=messages, timeline_events=events)
 
 
-@router.get("/operator", dependencies=[Depends(require_operator)], status_code=204)
-async def check_operator() -> None:
-    return None
-
-
-@router.post("/conversations/{conversation_id}/takeover", dependencies=[Depends(require_operator)])
+@router.post("/conversations/{conversation_id}/takeover")
 async def takeover(conversation_id: int, request: Request, body: TakeoverRequest | None = None) -> TakeoverState:
     try:
         enabled = await Orchestrator(request.app.state.db_engine, None).set_takeover(
@@ -164,7 +166,7 @@ async def takeover(conversation_id: int, request: Request, body: TakeoverRequest
     return TakeoverState(human_takeover=enabled)
 
 
-@router.post("/conversations/{conversation_id}/reply", dependencies=[Depends(require_operator)], status_code=201)
+@router.post("/conversations/{conversation_id}/reply", status_code=201)
 async def reply(conversation_id: int, body: MessageRequest, request: Request) -> ChatMessage:
     try:
         message = await Orchestrator(request.app.state.db_engine, None).manual_reply(conversation_id, body.text)
@@ -175,7 +177,7 @@ async def reply(conversation_id: int, body: MessageRequest, request: Request) ->
     return ChatMessage.model_validate(message)
 
 
-@router.post("/conversations/{conversation_id}/remind", dependencies=[Depends(require_operator)])
+@router.post("/conversations/{conversation_id}/remind")
 async def remind(conversation_id: int, request: Request) -> ReminderResult:
     engine = request.app.state.db_engine
     try:
@@ -190,7 +192,7 @@ async def remind(conversation_id: int, request: Request) -> ReminderResult:
                               status=chat.status, reminder_sent=chat.reminder_sent)
 
 
-@router.post("/conversations/{conversation_id}/retry-write", dependencies=[Depends(require_operator)], status_code=204)
+@router.post("/conversations/{conversation_id}/retry-write", status_code=204)
 async def retry_write(conversation_id: int, request: Request) -> None:
     engine = request.app.state.db_engine
     settings = await conversation_tms_settings(engine, request.app.state.settings, conversation_id)

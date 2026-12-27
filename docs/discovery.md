@@ -30,7 +30,7 @@ Dellivery delivers for ~2,000 D2C brands. Roughly **18% of cash-on-delivery (COD
 Verified against the live sandbox (`https://d2fx6o52qv8n2b.cloudfront.net`, docs in [tms_api.md](tms_api.md)):
 
 - **TMS reliability:** Paginated NDR feed (50/page, stops at `next_page: null`), **30 requests/min/key** (`429` + `Retry-After`), flaky 5xx and dropped responses. Client enforces **29 RPM**, exponential backoff + jitter, and deterministic `Idempotency-Key` headers on every write.
-- **Re-attempt window:** **Tomorrow (+1 to +3 days in IST), no Sundays**, slots `morning`, `afternoon`, `evening`. *(Trade-off: the TMS accepts same-day re-attempts, but the pilot starts tomorrow to avoid promising runs already out for delivery.)*
+- **Re-attempt window:** **Today to 3 days ahead in IST, no Sundays**, slots `morning`, `afternoon`, `evening` (matching the client brief and TMS sandbox docs).
 - **Address updates:** Require house/flat number, landmark, city, and a valid 6-digit pincode verified serviceable via `GET /v1/pincodes/{pincode}` before writing.
 - **COD-to-prepaid:** Capture intent and write `{"mode":"prepaid"}` to TMS; TMS sends the payment link.
 - **Safety & brand rules:** Always confirm details before writing. Never promise refunds, discounts, or free delivery. Send at most **1 reminder** on no-reply, then hand off to Ops. Close abusive chats politely with Ops contact and **no TMS write-back**. On `"STOP"` / explicit opt-out, call TMS opt-out, confirm once, and stop all messaging. Mask phone numbers, names, and addresses before third-party LLM calls and logs.

@@ -1,6 +1,8 @@
 """Small typed boundary around the model. It has no TMS tools or customer identifiers."""
 
+import asyncio
 import json
+import random
 from dataclasses import dataclass
 from datetime import date
 from typing import Literal
@@ -66,22 +68,40 @@ class Extractor:
                 "the requested action is unavailable. The application enforces the allowed actions.\n"
                 + brand.model_dump_json()
             )
+        payload = {
+            "model": self.settings.extraction_model, "temperature": 0,
+            "max_completion_tokens": 120, "store": False,
+            "messages": [{"role": "system", "content": prompt},
+                         {"role": "user", "content": json.dumps(context, ensure_ascii=False)}],
+            "response_format": {"type": "json_schema", "json_schema": {
+                "name": "delivery_intent", "strict": True, "schema": Extraction.model_json_schema(),
+            }},
+        }
         async with httpx.AsyncClient(timeout=15) as client:
-            response = await client.post(
-                "https://api.openai.com/v1/chat/completions",
-                headers={"Authorization": f"Bearer {key}"},
-                json={
-                    "model": self.settings.extraction_model, "temperature": 0,
-                    "max_completion_tokens": 120, "store": False,
-                    "messages": [{"role": "system", "content": prompt},
-                                 {"role": "user", "content": json.dumps(context, ensure_ascii=False)}],
-                    "response_format": {"type": "json_schema", "json_schema": {
-                        "name": "delivery_intent", "strict": True, "schema": Extraction.model_json_schema(),
-                    }},
-                },
-            )
-            response.raise_for_status()
-            body = response.json()
+            for attempt in range(3):
+                try:
+                    response = await client.post(
+                        "https://api.openai.com/v1/chat/completions",
+                        headers={"Authorization": f"Bearer {key}"},
+                        json=payload,
+                    )
+                except (httpx.TimeoutException, httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError):
+                    if attempt == 2:
+                        raise
+                    delay = 0.3 * 2**attempt
+                    await asyncio.sleep(delay + random.uniform(0, delay / 2))
+                    continue
+                if response.status_code != 429 and not 500 <= response.status_code < 600:
+                    response.raise_for_status()
+                    body = response.json()
+                    break
+                if attempt == 2:
+                    response.raise_for_status()
+                retry_after = response.headers.get("Retry-After", "")
+                delay = min(float(retry_after), 5.0) if retry_after.isascii() and retry_after.isdecimal() else 0.3 * 2**attempt
+                await asyncio.sleep(delay + random.uniform(0, delay / 2))
+            else:
+                raise AssertionError("extraction retry loop exhausted")
         usage = Usage.model_validate(body["usage"])
         try:
             choice = body["choices"][0]
